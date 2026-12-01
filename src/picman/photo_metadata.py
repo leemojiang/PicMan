@@ -2,6 +2,7 @@
 
 import shutil
 import subprocess
+from collections import defaultdict
 from collections.abc import Collection
 from pathlib import Path
 
@@ -30,24 +31,34 @@ def run_exiftool(
     )
 
 
+def find_xmp_sidecars(assets: Collection[Path]) -> dict[Path, list[Path]]:
+    by_directory = defaultdict(list)
+    for asset in assets:
+        by_directory[asset.parent].append(asset)
+    sidecars = {}
+    for directory, directory_assets in by_directory.items():
+        xmp_files = defaultdict(list)
+        for file in directory.iterdir():
+            if file.suffix.lower() == ".xmp":
+                xmp_files[file.name.casefold()].append(file)
+        for asset in directory_assets:
+            sidecars[asset] = (
+                xmp_files[asset.with_suffix(".xmp").name.casefold()]
+                + xmp_files[f"{asset.name}.xmp".casefold()]
+            )
+    return sidecars
+
+
 def write_select_labels(
     assets: Collection[Path], raw_sidecar_assets: Collection[Path]
 ) -> None:
     """Set the XMP label on writable images and the sidecars Bridge uses for RAW."""
-    targets = set(assets) - set(raw_sidecar_assets)
     raw_assets = set(raw_sidecar_assets)
-    for directory in {asset.parent for asset in assets}:
-        xmp_files = {}
-        for file in directory.iterdir():
-            if file.suffix.lower() == ".xmp":
-                xmp_files.setdefault(file.name.casefold(), []).append(file)
-        for asset in (path for path in assets if path.parent == directory):
-            shared = asset.with_suffix(".xmp")
-            shared_matches = xmp_files.get(shared.name.casefold(), [])
-            specific_matches = xmp_files.get(f"{asset.name}.xmp".casefold(), [])
-            targets.update(shared_matches + specific_matches)
-            if asset in raw_assets and not (shared_matches or specific_matches):
-                targets.add(shared)
+    targets = set(assets) - raw_assets
+    for asset, existing_sidecars in find_xmp_sidecars(assets).items():
+        targets.update(existing_sidecars)
+        if asset in raw_assets and not existing_sidecars:
+            targets.add(asset.with_suffix(".xmp"))
 
     if not targets:
         return

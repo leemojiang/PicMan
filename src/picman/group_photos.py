@@ -137,12 +137,12 @@ def group_photos(
         float, typer.Option(min=0.01, max=1, help="同组照片的最低画面相似度。")
     ] = 0.81,
     select: Annotated[
-        bool, typer.Option(help="按评分选出每组代表，并标记 Select。")
+        bool, typer.Option(help="只在每个堆栈内评分，选一张代表并标记 Select。")
     ] = False,
     method: Annotated[
         str,
         typer.Option(help="启用 --select 后使用的评分方式：local、sharpness 或 llm。"),
-    ] = "local",
+    ] = "sharpness",
     recursive: Annotated[
         bool, typer.Option(help="扫描子目录，每个目录分别建立堆栈。")
     ] = False,

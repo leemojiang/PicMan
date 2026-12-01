@@ -256,3 +256,88 @@ def test_type_carries_photo_stack_for_video_pairs(tmp_path):
         "PICMAN_STACKS_V1",
         "clip2.jpg\tclip1.jpg",
     ]
+
+
+def test_group_select_scores_only_stack_members_with_sharpness_by_default(
+    tmp_path,
+    monkeypatch,
+):
+    _write_jpeg(tmp_path / "first.jpg")
+    _write_jpeg(tmp_path / "second.jpg", 1)
+    _write_jpeg(tmp_path / "outside.jpg", 60)
+    methods = []
+
+    def fake_score(preview, method, config):
+        methods.append(method)
+        return 80
+
+    monkeypatch.setattr("picman.select_photos.score_photo", fake_score)
+    result = CliRunner().invoke(app, ["group", str(tmp_path), "--select", "--debug"])
+    assert result.exit_code == 0, result.output
+    assert methods == ["sharpness", "sharpness"]
+    assert "outside.jpg" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        ([], {"paired.jpg", "standalone.jpg", "nested/unguarded.jpg"}),
+        (
+            ["--stack-policy", "selected"],
+            {"paired.jpg", "standalone.jpg", "picked.jpg", "nested/unguarded.jpg"},
+        ),
+        (
+            ["--stack-policy", "all"],
+            {
+                "paired.jpg",
+                "standalone.jpg",
+                "picked.jpg",
+                "other.jpg",
+                "nested/unguarded.jpg",
+                "nested/group1.jpg",
+                "nested/group2.jpg",
+            },
+        ),
+    ],
+)
+def test_select_applies_each_stack_policy_to_subdirectories(
+    tmp_path,
+    policy,
+    expected,
+):
+    for name in ("picked.jpg", "other.jpg", "paired.jpg", "standalone.jpg"):
+        _write_jpeg(tmp_path / name)
+    for name in ("picked.NEF", "paired.CR3"):
+        (tmp_path / name).touch()
+    (tmp_path / "picked.NEF.XMP").write_text(
+        '<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+        'xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="Select"/>'
+    )
+    (tmp_path / ".picman-stacks.txt").write_text(
+        "PICMAN_STACKS_V1\nother.jpg\tpicked.jpg\tpicked.NEF\npaired.jpg\tpaired.CR3\n"
+    )
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    for name in ("unguarded.jpg", "group1.jpg", "group2.jpg"):
+        _write_jpeg(nested / name)
+    (nested / ".picman-stacks.txt").write_text(
+        "PICMAN_STACKS_V1\ngroup1.jpg\tgroup2.jpg\n"
+    )
+
+    runner = CliRunner()
+    command = [
+        "select",
+        str(tmp_path),
+        "--recursive",
+        "--debug",
+        "--top-percent",
+        "100",
+    ]
+    result = runner.invoke(app, [*command, *policy])
+    assert result.exit_code == 0, result.output
+    shown = {
+        line.split()[1].removesuffix(",").replace("\\", "/")
+        for line in result.output.splitlines()
+        if line.strip() and line.strip()[0].isdigit()
+    }
+    assert shown == expected
