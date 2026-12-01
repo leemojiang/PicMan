@@ -9,11 +9,15 @@ from pathlib import Path
 def require_exiftool() -> str:
     tool = shutil.which("exiftool")
     if tool is None:
-        raise RuntimeError("找不到 ExifTool，请安装后加入 PATH（https://exiftool.org/）。")
+        raise RuntimeError(
+            "找不到 ExifTool，请安装后加入 PATH（https://exiftool.org/）。"
+        )
     return tool
 
 
-def run_exiftool(options: list[str], files: Collection[Path]) -> subprocess.CompletedProcess:
+def run_exiftool(
+    options: list[str], files: Collection[Path]
+) -> subprocess.CompletedProcess:
     # ExifTool reads UTF-8 paths reliably on Windows from an argument file.
     paths = [str(file.absolute()) for file in files]
     if any("\n" in path or "\r" in path for path in paths):
@@ -26,7 +30,9 @@ def run_exiftool(options: list[str], files: Collection[Path]) -> subprocess.Comp
     )
 
 
-def write_select_labels(assets: Collection[Path], raw_sidecar_assets: Collection[Path]) -> None:
+def write_select_labels(
+    assets: Collection[Path], raw_sidecar_assets: Collection[Path]
+) -> None:
     """Set the XMP label on writable images and the sidecars Bridge uses for RAW."""
     targets = set(assets) - set(raw_sidecar_assets)
     raw_assets = set(raw_sidecar_assets)
@@ -54,4 +60,6 @@ def write_select_labels(assets: Collection[Path], raw_sidecar_assets: Collection
     )
     if result.returncode:
         errors = result.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"部分标签可能已写入。ExifTool 报错：\n{errors or result.stdout.decode().strip()}")
+        raise RuntimeError(
+            f"部分标签可能已写入。ExifTool 报错：\n{errors or result.stdout.decode().strip()}"
+        )

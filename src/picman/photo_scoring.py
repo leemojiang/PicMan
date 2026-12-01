@@ -53,6 +53,7 @@ def _composition(image: Image.Image) -> float:
     total = sum(cols) + sum(rows)
     if total == 0:
         return 45.0
+
     # Reward meaningful detail away from a single central blob, while allowing
     # asymmetric compositions. Entropy is a robust proxy for spatial variety.
     def entropy(values: list[float]) -> float:
@@ -64,8 +65,14 @@ def _composition(image: Image.Image) -> float:
 
     spread = (entropy(cols) + entropy(rows)) / 2
     # Rule-of-thirds lines often contain subject edges; reward some detail there.
-    thirds = sum(ImageStat.Stat(edge.crop((max(0, a - 1), 0, min(w, a + 2), h))).sum[0] for a in x[1:-1])
-    thirds += sum(ImageStat.Stat(edge.crop((0, max(0, a - 1), w, min(h, a + 2)))).sum[0] for a in y[1:-1])
+    thirds = sum(
+        ImageStat.Stat(edge.crop((max(0, a - 1), 0, min(w, a + 2), h))).sum[0]
+        for a in x[1:-1]
+    )
+    thirds += sum(
+        ImageStat.Stat(edge.crop((0, max(0, a - 1), w, min(h, a + 2)))).sum[0]
+        for a in y[1:-1]
+    )
     thirds_ratio = thirds / max(total, 1)
     return max(0.0, min(100.0, 55 * spread + 45 * min(1.0, thirds_ratio * 3)))
 
@@ -89,13 +96,17 @@ def _local_score(preview: Image.Image) -> float:
     clarity = _sharpness(image)
     composition = _composition(image)
     tone = _tonality(image)
-    return round(max(0.0, min(100.0, clarity * 0.40 + composition * 0.30 + tone * 0.30)), 2)
+    return round(
+        max(0.0, min(100.0, clarity * 0.40 + composition * 0.30 + tone * 0.30)), 2
+    )
 
 
 def _chat_completions_url(endpoint: str) -> str:
     endpoint = endpoint.strip().rstrip("/")
     if not endpoint:
-        raise ValueError("LLM endpoint is empty; configure an OpenAI-compatible chat endpoint.")
+        raise ValueError(
+            "LLM endpoint is empty; configure an OpenAI-compatible chat endpoint."
+        )
     parsed = urlsplit(endpoint)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("LLM endpoint must be an http(s) URL.")
@@ -112,7 +123,9 @@ def _llm_score(preview: Image.Image, config: LLMConfig) -> float:
         raise ValueError("LLM model is empty; configure a vision-capable model name.")
     api_key = str(config.api_key or "").strip()
     if not api_key:
-        raise ValueError("LLM API key is empty; configure credentials for the selected endpoint.")
+        raise ValueError(
+            "LLM API key is empty; configure credentials for the selected endpoint."
+        )
 
     image = preview.convert("RGB")
     image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
@@ -121,33 +134,54 @@ def _llm_score(preview: Image.Image, config: LLMConfig) -> float:
     encoded = base64.b64encode(stream.getvalue()).decode("ascii")
     body = {
         "model": model,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Rate this photograph's overall photographic quality from 0 to 100, considering clarity/focus, composition, and tonal treatment. Return only JSON: {\"score\": number}. Do not judge the subject's worth."},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}},
-            ],
-        }],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Rate this photograph's overall photographic quality from 0 to 100, considering clarity/focus, composition, and tonal treatment. Return only JSON: {\"score\": number}. Do not judge the subject's worth.",
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+                    },
+                ],
+            }
+        ],
     }
-    request = Request(endpoint, data=json.dumps(body).encode("utf-8"), headers={
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }, method="POST")
+    request = Request(
+        endpoint,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
     try:
         with urlopen(request, timeout=60) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
-        raise RuntimeError(f"视觉评分请求失败（HTTP {exc.code}），请检查 endpoint、model 和 api_key。") from None
+        raise RuntimeError(
+            f"视觉评分请求失败（HTTP {exc.code}），请检查 endpoint、model 和 api_key。"
+        ) from None
     except (URLError, TimeoutError, OSError):
-        raise RuntimeError("无法连接视觉评分服务，请检查 endpoint 和网络连接。") from None
+        raise RuntimeError(
+            "无法连接视觉评分服务，请检查 endpoint 和网络连接。"
+        ) from None
     except (UnicodeDecodeError, json.JSONDecodeError):
-        raise RuntimeError("Vision scoring endpoint returned invalid JSON; verify it implements OpenAI chat completions.") from None
+        raise RuntimeError(
+            "Vision scoring endpoint returned invalid JSON; verify it implements OpenAI chat completions."
+        ) from None
 
     try:
         content = payload["choices"][0]["message"]["content"]
         if isinstance(content, list):
-            content = " ".join(part.get("text", "") for part in content if isinstance(part, dict))
+            content = " ".join(
+                part.get("text", "") for part in content if isinstance(part, dict)
+            )
         content = content.strip()
         if content.startswith("```") and content.endswith("```"):
             content = content.partition("\n")[2].removesuffix("```")
@@ -155,11 +189,15 @@ def _llm_score(preview: Image.Image, config: LLMConfig) -> float:
         if type(score) not in (int, float) or not 0 <= score <= 100:
             raise ValueError
     except (AttributeError, KeyError, IndexError, TypeError, ValueError):
-        raise RuntimeError("视觉模型没有按要求返回 0 到 100 的 JSON 分数，请检查 model。") from None
+        raise RuntimeError(
+            "视觉模型没有按要求返回 0 到 100 的 JSON 分数，请检查 model。"
+        ) from None
     return round(float(score), 2)
 
 
-def score_photo(preview: Image.Image, method: str = "local", config: LLMConfig | None = None) -> float:
+def score_photo(
+    preview: Image.Image, method: str = "local", config: LLMConfig | None = None
+) -> float:
     """Score a PIL preview on a bounded 0..100 scale.
 
     Methods: ``local`` (clarity, composition, tonality), ``sharpness`` (detail
@@ -169,7 +207,9 @@ def score_photo(preview: Image.Image, method: str = "local", config: LLMConfig |
         raise TypeError("preview must be a PIL.Image.Image")
     method = method.strip().lower()
     if method not in SCORING_METHODS:
-        raise ValueError(f"Unknown scoring method {method!r}; choose one of: {', '.join(SCORING_METHODS)}.")
+        raise ValueError(
+            f"Unknown scoring method {method!r}; choose one of: {', '.join(SCORING_METHODS)}."
+        )
     if method == "sharpness":
         return round(_sharpness(_gray(preview)), 2)
     if method == "llm":

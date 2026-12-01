@@ -6,12 +6,14 @@ from typer import Typer
 from picman.organize_by_date import organize_photos_by_date
 from picman.organize_by_filetype import organize_photos_by_filetype
 from picman.organize_by_rating import organize_by_rating
+from picman.select_photos import select_photos
 
 app= Typer(no_args_is_help=True)
 
 app.command("date",help="按日期整理照片")(organize_photos_by_date)
 app.command("type",help="把文件中的视频以及字幕移动到文件夹")(organize_photos_by_filetype)
 app.command("rate",help="按照打分等级整理照片")(organize_by_rating)
+app.command("select", help="自动初筛目录中的照片并标记 Select")(select_photos)
 
 
 # def main():
