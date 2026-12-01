@@ -38,7 +38,9 @@ def _sharpness(image: Image.Image) -> float:
     """Map edge-detail variance to a gently saturating 0..100 score."""
     edges = _edges(image)
     variance = ImageStat.Stat(edges).var[0]
-    return 100.0 * (1.0 - math.exp(-variance / 520.0))
+    # Camera previews commonly exceed the old 520 scale, which made almost every
+    # photo score 97-100. Keep ordinary high-detail photos in a useful range.
+    return 100.0 * (1.0 - math.exp(-variance / 5000.0))
 
 
 def _composition(image: Image.Image) -> float:

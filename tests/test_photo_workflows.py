@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 import piexif
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 import pytest
 from typer.testing import CliRunner
 
@@ -355,3 +355,21 @@ def test_bridge_startup_script_has_valid_javascript_syntax(tmp_path):
         ["node", "--check", str(script)], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_sharpness_score_is_discriminating_and_penalizes_blur():
+    sharp = Image.new("RGB", (640, 480), "#8899aa")
+    draw = ImageDraw.Draw(sharp)
+    for index in range(20):
+        x = index * 30
+        draw.rectangle(
+            (x, 20, x + 25, 460), fill=(40 + index * 8, 70 + index * 5, 90 + index * 3)
+        )
+        draw.line((x, 0, x + 120, 479), fill="white", width=3)
+    blurred = sharp.filter(ImageFilter.GaussianBlur(2.5))
+
+    sharp_score = score_photo(sharp, "sharpness")
+    blurred_score = score_photo(blurred, "sharpness")
+
+    assert 20 < sharp_score < 95
+    assert blurred_score < sharp_score
