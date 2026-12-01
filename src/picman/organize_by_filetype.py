@@ -1,47 +1,37 @@
-import pprint
-import shutil
-from pathlib import Path
-from typing import List
-from tqdm import tqdm
+"""Move videos and their related files into the Videos folder."""
+
+from typing import Annotated
+
+import typer
+
+from .cli_paths import SourceOption, confirm_paths, resolve_source
+from .photo_moves import capture_stem, files_in, move_units
 
 
-
-def organize_photos_by_filetype(source_dir: str = "./", suffix:List[str] = [".mkv",".mp4"] ,debug:bool = False):
-    source = Path(source_dir).resolve()
-    target_folder = source / "Videos"
-    target_folder.mkdir(exist_ok=True)
-
-    suffix_lower = [s.lower() for s in suffix]
-
-    if not source.exists():
-        raise FileNotFoundError(f"Source directory {source} does not exist.")
-    
-    files = [f for f in source.iterdir() if f.is_file() and f.suffix.lower() in suffix_lower]
-    if not files:
-        print("No files found in source directory.")
+def organize_photos_by_filetype(
+    source_dir: SourceOption = None,
+    suffix: Annotated[list[str], typer.Option()] = [".mkv", ".mp4"],
+    debug: bool = False,
+):
+    source = resolve_source(None, source_dir)
+    target = source / "Videos"
+    if not confirm_paths(source, debug=debug, target=target):
         return
+    try:
+        files = files_in(source)
+        extensions = {extension.lower() for extension in suffix}
+        stems = {
+            capture_stem(file) for file in files if file.suffix.lower() in extensions
+        }
+        if not stems:
+            typer.echo("No matching files found in source directory.")
+            return
 
-    
-    pprint.pp(files)
-    if input("Process? [Y/N]?").lower() == 'y':
-        print("Processing")
-    else:
-        print("Abort")
-        return
-
-    file_names ={f.stem for f in files}
-    all_files = [f for f in source.iterdir() if f.is_file()]
-    for file in all_files:
-        if file.stem in file_names:
-            dst_file = target_folder / file.name
-
-            if dst_file.exists():
-                tqdm.write(f"Skipping {dst_file.name}, already exists.")
-            else:
-                if debug:
-                    tqdm.write(f"Debug : \nFrom {file} \nTo {dst_file}")
-                else:
-                    shutil.move(file,dst_file)
-
-    print("Done")
-               
+        by_capture = {stem: [] for stem in stems}
+        for file in files:
+            if (stem := capture_stem(file)) in stems:
+                by_capture[stem].append(file)
+        move_units([(assets, target) for assets in by_capture.values()], debug=debug)
+    except (OSError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None

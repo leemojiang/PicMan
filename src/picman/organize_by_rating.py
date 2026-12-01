@@ -1,167 +1,115 @@
-import os
+"""Organize captures by their Bridge rating and label."""
+
+import json
 import shutil
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 from pathlib import Path
-from pprint import pprint
 
-import piexif
-from tqdm import tqdm
+import typer
+from PIL import Image
 
-def parse_bridge_xml(file: Path):
+from .cli_paths import SourceOption, resolve_source
+from .photo_metadata import run_exiftool
+from .photo_moves import capture_stem, files_in, move_units
+from .photos import IMAGE_SUFFIXES, _open_image
+
+
+_XMP = "{http://ns.adobe.com/xap/1.0/}"
+
+
+def _parse_xmp(root: ET.Element) -> dict:
+    metadata = {}
+    for element in root.iter():
+        for name in ("Rating", "Label"):
+            tag = _XMP + name
+            value = element.attrib.get(tag) if element.tag != tag else element.text
+            if value:
+                metadata[name] = float(value) if name == "Rating" else value.strip()
+    return metadata
+
+
+def parse_bridge_xml(file: Path) -> dict:
     try:
-        # 解析 XML 文件
-        tree = ET.parse(file)
-        root = tree.getroot()
-
-        # 定义命名空间
-        ns = {
-            "x": "adobe:ns:meta/",
-            "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
-            "xmp": "http://ns.adobe.com/xap/1.0/",
-        }
-
-        # 寻找 rdf:Description 节点
-        description_elem = root.find(".//rdf:Description", ns)
-        if description_elem is None:
-            raise ValueError("未找到 rdf:Description 节点")
-
-        # 提取 Rating
-        rating = None
-        if "{" + ns["xmp"] + "}Rating" in description_elem.attrib:
-            rating = int(description_elem.attrib["{" + ns["xmp"] + "}Rating"])
-
-        # 提取 Label
-        label = None
-        if "{" + ns["xmp"] + "}Label" in description_elem.attrib:
-            label = description_elem.attrib["{" + ns["xmp"] + "}Label"]
-
-        return {"Rating": rating, "Label": label}
-
-    except Exception as e:
-        print(f"错误: {e}")
+        return _parse_xmp(ET.parse(file).getroot())
+    except (ET.ParseError, OSError, ValueError):
         return {}
 
 
-def parse_image_exif(file: Path):
-    """
-    Read EXIF and XMP metadata from image file.
-    piexif can read XMP data stored in JPEG/TIFF files.
-    """
+def parse_image_exif(file: Path) -> dict:
     try:
-        exif_dict = piexif.load(str(file))
-        
-        rating = None
-        label = None
-        
-        # Extract XMP data if available
-        if "XMP" in exif_dict:
-            xmp_data = exif_dict["XMP"].decode('utf-8', errors='ignore')
-            
-            # Parse Rating from XMP
-            if '<xmp:Rating>' in xmp_data:
-                try:
-                    start = xmp_data.find('<xmp:Rating>') + len('<xmp:Rating>')
-                    end = xmp_data.find('</xmp:Rating>')
-                    rating = int(xmp_data[start:end])
-                except (ValueError, IndexError):
-                    rating = None
-            
-            # Parse Label from XMP
-            if '<xmp:Label>' in xmp_data:
-                try:
-                    start = xmp_data.find('<xmp:Label>') + len('<xmp:Label>')
-                    end = xmp_data.find('</xmp:Label>')
-                    label = xmp_data[start:end]
-                except IndexError:
-                    label = None
-        
-        # Also check 0th IFD for some camera-specific rating tags
-        if "0th" in exif_dict:
-            exif_data = exif_dict["0th"]
-            # Tag 18246 (0x4726) - Author, some cameras use for rating
-            # Tag 18247 (0x4727) - Comments
-            pass
-        
-        return {"Rating": rating, "Label": label}
-
-    except Exception as e:
-        tqdm.write(f"Cannot read EXIF: {file.name} - {e}")
+        with _open_image(file) as image:
+            packet = image.info.get("xmp") or image.info.get("XML:com.adobe.xmp")
+            if not packet and image.format == "TIFF":
+                packet = image.tag_v2.get(700)
+            return _parse_xmp(ET.fromstring(packet)) if packet else {}
+    except (
+        ET.ParseError,
+        OSError,
+        SyntaxError,
+        TypeError,
+        ValueError,
+        Image.DecompressionBombError,
+    ):
         return {}
 
 
-def get_metadata(file: Path):
-    # 支持的图片格式
-    image_extensions = {".jpg", ".jpeg", ".tiff", ".dng", ".png", ".orf", ".arw"}
-    meta_extensions = {".xml", ".xmp"}
-    if file.suffix.lower() in image_extensions:
-        return parse_image_exif(file)
-
-    elif file.suffix.lower() in meta_extensions:
+def get_metadata(file: Path) -> dict:
+    suffix = file.suffix.lower()
+    if suffix in (".xml", ".xmp"):
         return parse_bridge_xml(file)
-
+    if suffix in IMAGE_SUFFIXES:
+        return parse_image_exif(file)
     return {}
 
 
-def organize_by_rating(source_dir: str = "./", debug: bool = False):
-    source = Path(source_dir)
-    delete_dir = source / "delete"
-    pending_dir = source / "pending"
-
-    # 创建目标文件夹
-    delete_dir.mkdir(exist_ok=True)
-    pending_dir.mkdir(exist_ok=True)
-
-    # Rating files
-    file_rating = {}
-    file_label = {}
-
-    def rate_files_in_path(dir_: Path):
-        files = [f for f in dir_.iterdir() if f.is_file()]
-
-        for file in tqdm(files,desc=f"Rating files in {dir_}", unit='file'):
-            metadata = get_metadata(file)
-            # pprint(metadata)
-            rating = metadata.get("Rating", None)
-            label = metadata.get("Label", None)
-            if rating:
-                file_rating.setdefault(file.stem, []).append(rating)
-            if label:
-                file_label.setdefault(file.stem, []).append(label)
-
-    def move_files_in_path(dir_: Path):
-        # move file
-
-        files = [f for f in dir_.iterdir() if f.is_file()]
-
-        for file in tqdm(files,desc=f"Organizing files in {dir_}", unit='file'):
-            rating = file_rating.get(file.stem,[])
-            if not rating:
-                target = pending_dir / file.name  
-            
-            elif max(rating) == -1: # Rating -1 is reject
-                target = delete_dir / file.name
-            else: # Base dir
-                target = source /file.name
+def _embedded_metadata(files: list[Path]) -> dict[Path, dict]:
+    images = [file for file in files if file.suffix.lower() in IMAGE_SUFFIXES]
+    if not images or not shutil.which("exiftool"):
+        return {}
+    result = run_exiftool(["-j", "-XMP-xmp:Rating", "-XMP-xmp:Label"], images)
+    return {Path(row["SourceFile"]): row for row in json.loads(result.stdout or b"[]")}
 
 
-            if debug:
-                tqdm.write(f"Moving file: {file.name} -> {target}")
+def organize_by_rating(
+    source_dir: SourceOption = None,
+    debug: bool = False,
+):
+    source = resolve_source(None, source_dir)
+    typer.echo(f"Source: {source}")
+    delete_dir, pending_dir = source / "delete", source / "pending"
+
+    try:
+        files = [
+            file
+            for directory in (source, delete_dir, pending_dir)
+            if directory.is_dir()
+            for file in files_in(directory)
+        ]
+        by_capture = defaultdict(list)
+        for file in files:
+            by_capture[capture_stem(file)].append(file)
+        embedded = _embedded_metadata(files)
+        destinations = []
+        for assets in by_capture.values():
+            metadata = [
+                embedded[file] if file in embedded else get_metadata(file)
+                for file in assets
+            ]
+            ratings = [
+                rating for row in metadata if (rating := row.get("Rating")) is not None
+            ]
+            labels = {row.get("Label") for row in metadata}
+            if any(rating > 0 for rating in ratings):
+                target = source
+            elif -1 in ratings or "Reject" in labels:
+                target = delete_dir
+            elif "Select" in labels:
+                target = source
             else:
-                if not target.exists():  # 检查目标文件是否存在
-                    shutil.move(file, target)
-                else:
-                    tqdm.write(f"File '{target}' already exists, skipping...")
-
-    rate_files_in_path(source)
-    rate_files_in_path(delete_dir)
-    rate_files_in_path(pending_dir)
-
-    if debug:
-        pprint(file_rating)
-        # pprint(file_label)
-    
-    move_files_in_path(source)
-    move_files_in_path(delete_dir)
-    move_files_in_path(pending_dir)
-
-    
+                target = pending_dir
+            destinations.append((assets, target))
+        move_units(destinations, debug=debug)
+    except (OSError, RuntimeError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
