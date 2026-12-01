@@ -13,7 +13,6 @@ from picman.llm_config import LLMConfig
 from picman.main import app
 from picman.photo_metadata import run_exiftool
 from picman.photo_scoring import score_photo
-from picman.photos import discover_photos
 
 
 def _write_jpeg(path, seconds=0, *, different=False):
@@ -65,21 +64,20 @@ def test_group_requires_both_similarity_and_time_and_keeps_raw_with_jpeg(tmp_pat
     ]
 
 
-@pytest.mark.skipif(
-    not shutil.which("exiftool"), reason="ExifTool is required for XMP writes"
-)
-def test_select_writes_embedded_jpeg_and_raw_sidecar_without_discarding_rating(
-    tmp_path,
+def test_select_caches_one_capture_result_for_both_raw_and_jpeg_assets(
+    tmp_path, monkeypatch
 ):
     jpg = tmp_path / "同一张.jpg"
     raw = tmp_path / "同一张.NEF"
-    xmp = tmp_path / "同一张.XMP"
     _write_jpeg(jpg)
     raw.write_bytes(b"original raw data")
-    result = run_exiftool(["-XMP-xmp:Rating=4"], [xmp])
-    assert result.returncode == 0
-    photos = discover_photos(tmp_path)
-    assert len(photos) == 1
+    calls = []
+
+    def fake_score(preview, method, config):
+        calls.append(method)
+        return 77.5
+
+    monkeypatch.setattr("picman.select_photos.score_photo", fake_score)
     command = [
         "select",
         "--source-dir",
@@ -93,13 +91,15 @@ def test_select_writes_embedded_jpeg_and_raw_sidecar_without_discarding_rating(
         result = runner.invoke(app, command)
         assert result.exit_code == 0, result.output
 
-    result = run_exiftool(["-j", "-XMP-xmp:Label", "-XMP-xmp:Rating"], [jpg, xmp])
-    embedded, sidecar = json.loads(result.stdout)
-    assert embedded["Label"] == sidecar["Label"] == "Select"
-    assert sidecar["Rating"] == 4
+    document = json.loads(
+        (tmp_path / ".picman-filters" / "sharpness.json").read_text(encoding="utf-8")
+    )
+    assert calls == ["sharpness"]
+    assert document["photos"]["同一张.jpg"]["status"] == "complete"
+    assert document["photos"]["同一张.NEF"]["status"] == "complete"
+    assert document["photos"]["同一张.jpg"]["result"]["score"] == 77.5
+    assert document["photos"]["同一张.NEF"]["result"]["score"] == 77.5
     assert raw.read_bytes() == b"original raw data"
-    assert not list(tmp_path.glob("*_original"))
-    assert discover_photos(tmp_path)[0].captured_at == datetime(2025, 9, 1)
 
 
 def test_missing_llm_config_creates_template(tmp_path, monkeypatch):

@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from picman.filter_data import (
+    FILTER_SCHEMA,
+    ensure_filter,
+    filter_paths,
+    new_filter,
+    read_filter,
+    update_photo_result,
+    write_filter,
+)
+
+
+def _photo(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (8, 8), "white").save(path)
+
+
+def test_new_filter_has_flexible_per_image_pending_records(tmp_path):
+    _photo(tmp_path / "景色 one.jpg")
+    _photo(tmp_path / "sub" / "portrait.png")
+
+    document = new_filter(
+        tmp_path,
+        "landscape",
+        description="Find landscape photos",
+        prompt="Mark landscape scenes and explain why.",
+        recursive=True,
+        method="agent",
+    )
+
+    assert document["schema"] == FILTER_SCHEMA
+    metadata = document["filter"]
+    assert metadata["name"] == "landscape"
+    assert metadata["description"] == "Find landscape photos"
+    assert metadata["prompt"] == "Mark landscape scenes and explain why."
+    assert metadata["method"] == "agent"
+    assert metadata["recursive"] is True
+    assert metadata["created_at"]
+    assert metadata["updated_at"] == metadata["created_at"]
+    assert metadata["apply_defaults"] == {}
+    assert set(document["photos"]) == {"景色 one.jpg", "sub/portrait.png"}
+    assert all(
+        row["status"] == "pending" and row["result"] == {} and row["updated_at"] is None
+        for row in document["photos"].values()
+    )
+    result_path, prompt_path = filter_paths(tmp_path, "landscape")
+    assert read_filter(result_path) == document
+    assert "intentionally open-ended" in prompt_path.read_text(encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        new_filter(tmp_path, "landscape")
+
+
+def test_ensure_filter_adds_new_paths_and_preserves_completed_results(tmp_path):
+    _photo(tmp_path / "first.jpg")
+    document = ensure_filter(tmp_path, "review", method="sharpness")
+    original = document["photos"]["first.jpg"]["updated_at"]
+    update_photo_result(
+        document,
+        "first.jpg",
+        status="complete",
+        result={"score": 93.2, "tag": ["favorite"], "comment": "clear and well framed"},
+    )
+    result_path, _ = filter_paths(tmp_path, "review")
+    write_filter(result_path, document)
+
+    _photo(tmp_path / "second.jpg")
+    _photo(tmp_path / "nested" / "third.jpg")
+    reopened = ensure_filter(tmp_path, "review", recursive=True)
+
+    assert reopened["filter"]["method"] == "sharpness"
+    assert reopened["filter"]["recursive"] is True
+    assert reopened["photos"]["first.jpg"]["status"] == "complete"
+    assert reopened["photos"]["first.jpg"]["result"]["tag"] == ["favorite"]
+    assert reopened["photos"]["first.jpg"]["updated_at"] != original
+    assert reopened["photos"]["second.jpg"]["status"] == "pending"
+    assert reopened["photos"]["nested/third.jpg"]["status"] == "pending"
+
+
+@pytest.mark.parametrize(
+    "bad_path", ["../outside.jpg", "/etc/passwd", "a\\b.jpg", "a//b.jpg", "./a.jpg"]
+)
+def test_read_filter_rejects_paths_outside_normalized_source(tmp_path, bad_path):
+    document = {
+        "schema": FILTER_SCHEMA,
+        "filter": {"name": "safe"},
+        "photos": {
+            bad_path: {"status": "pending", "result": {}},
+        },
+    }
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        read_filter(path)
+
+
+@pytest.mark.parametrize("status", ["pending", "complete", "error"])
+def test_update_photo_result_supports_all_statuses(tmp_path, status):
+    _photo(tmp_path / "photo.jpg")
+    document = ensure_filter(tmp_path, "status")
+    update_photo_result(
+        document,
+        "photo.jpg",
+        status=status,
+        result={"labels": ["outdoor", "portrait"], "score": 0.75, "extra": {"foo": 1}},
+        error="decoder warning" if status == "error" else None,
+    )
+    row = document["photos"]["photo.jpg"]
+    assert row["status"] == status
+    assert row["result"]["extra"] == {"foo": 1}
+    if status == "error":
+        assert row["error"] == "decoder warning"
+
+
+def test_update_photo_result_round_trips_arbitrary_result_and_clears_stale_error(
+    tmp_path,
+):
+    _photo(tmp_path / "photo.jpg")
+    document = ensure_filter(tmp_path, "agent-result")
+    update_photo_result(
+        document,
+        "photo.jpg",
+        status="error",
+        result={"reason": "temporary failure"},
+        error="temporary failure",
+    )
+    update_photo_result(
+        document,
+        "photo.jpg",
+        status="complete",
+        result={
+            "tags": ["landscape", "sunset"],
+            "quality": {"composition": 0.9, "sharpness": 0.8},
+            "agent_note": None,
+        },
+    )
+
+    result_path, _ = filter_paths(tmp_path, "agent-result")
+    write_filter(result_path, document)
+    row = read_filter(result_path)["photos"]["photo.jpg"]
+
+    assert row["status"] == "complete"
+    assert row["result"] == {
+        "tags": ["landscape", "sunset"],
+        "quality": {"composition": 0.9, "sharpness": 0.8},
+        "agent_note": None,
+    }
+    assert row["updated_at"]
+    assert "error" not in row
+
+
+def test_invalid_filter_names_and_symlinked_filter_directory_are_rejected(tmp_path):
+    for name in ("../escape", "", "bad/name", "x" * 65):
+        with pytest.raises(ValueError):
+            filter_paths(tmp_path, name)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = tmp_path / ".picman-filters"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlinks are unavailable in this environment")
+    with pytest.raises(ValueError):
+        filter_paths(tmp_path, "safe")
+
+
+def test_write_filter_rejects_non_json_and_does_not_damage_existing_file(tmp_path):
+    _photo(tmp_path / "photo.jpg")
+    document = ensure_filter(tmp_path, "safe")
+    path, _ = filter_paths(tmp_path, "safe")
+    before = path.read_bytes()
+
+    document["photos"]["photo.jpg"]["result"] = {"not-a-number": float("nan")}
+    with pytest.raises(ValueError):
+        write_filter(path, document)
+    assert path.read_bytes() == before
+
+
+def test_update_requires_an_existing_photo_record(tmp_path):
+    document = {"schema": FILTER_SCHEMA, "filter": {"name": "safe"}, "photos": {}}
+    with pytest.raises(KeyError):
+        update_photo_result(document, "missing.jpg", status="complete", result={})
