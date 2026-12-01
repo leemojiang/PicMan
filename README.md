@@ -132,7 +132,7 @@ With **`--select`**, PicMan scores the captures within each resulting stack and 
 | `--seconds N` | Maximum span in seconds between the earliest and latest capture in a stack. Default `12`. |
 | `--min-similarity N` | Minimum preview similarity for every pair in a stack. Default `0.81`. Higher values make grouping stricter. |
 | `--select` / `--no-select` | Choose and label a winner in each stack with `--select`. Defaults to grouping only. |
-| `--method METHOD` | Scoring method for `--select`. Choose `sharpness`, `local`, or `llm`. Defaults to `sharpness`. The time and similarity options set group membership. |
+| `--method METHOD` | Scoring method for `--select`. Choose `sharpness` or `local`. Defaults to `sharpness`. The time and similarity options set group membership. |
 | `--recursive` / `--no-recursive` | Include subdirectories and build separate stacks in each directory. Defaults to scanning the source directory only. |
 | `--debug` / `--dry-run` | Preview stacks and any winners without writing a manifest or labels. |
 | `--yes` / `-y` | Skip the source-directory confirmation and apply the operation. |
@@ -145,44 +145,124 @@ PicMan writes `.picman-stacks.txt` in each folder with proposed stacks. Adobe Br
 2. In Bridge, open **Preferences → Startup Scripts → Reveal My Startup Scripts**. Copy the exported script to that folder and restart Bridge. Enable the script if Bridge prompts you.
 3. Open the photo folder in Bridge, clear any active filters, and run **Tools → PicMan: Import Stacks**. For a recursive scan, run it in each folder with a manifest. The importer preserves existing stacks and skips proposals that overlap them.
 
-### Automatically Select Photos
+### Create Local Photo Filters and Initial Culling
+
+`pm select` evaluates photos and writes a resumable filter file under `.picman-filters/`. It does not change XMP labels by default. This keeps scoring and selection suggestions separate from the metadata that Bridge and other photo tools own.
 
 ```bash
+# Evaluate the current folder with the default sharpness filter
 pm select --debug
-pm select --stack-policy selected --debug
-pm select --source-dir "./photos" --method sharpness --top-percent 10 --min-score 50
-pm select --source-dir "./photos" --method llm --min-score 75
+
+# Evaluate photos outside existing PicMan stacks and write the cache
+pm select --source-dir "./photos"
+
+# Also evaluate groups that already contain a Select-labeled member
+pm select --source-dir "./photos" --stack-policy selected
+
+# Evaluate every capture, including grouped photos
+pm select --source-dir "./photos" --stack-policy all --recursive
+
+# Resume the same filter after adding photos
+pm select --source-dir "./photos"
+
+# Recalculate all scores even when complete cached results exist
+pm select --source-dir "./photos" --rescore
 ```
 
-`pm select` ranks eligible captures together. By default, it scores ungrouped captures and skips members of multi-capture stacks listed in `.picman-stacks.txt`. RAW/JPEG pairs count as one capture, so a stack that contains just a RAW/JPEG pair remains eligible.
+Each run uses `.picman-filters/<filter-name>.json` and `.picman-filters/<filter-name>.prompt.md`. The JSON contains one record for every discovered image asset. RAW and JPEG files from the same capture receive the same result but remain separate records, so a later Bridge operation can update both. A result is saved after every scored photo. An interrupted run resumes from completed records and adds newly discovered files as `pending`.
+
+The default filter name is the scoring method, normally `sharpness`. The default output contains:
+
+- a continuous `score` from 0 to 100;
+- `rank` and `percentile` values across the processed candidates;
+- a non-destructive `suggested_label`: `Select`, `Reject`, or empty.
+
+The suggested labels are metadata only. They become Bridge labels only when you run **Tools → PicMan: Apply Filter**. The default suggestion uses the sharpest 10% and the least-sharp 20%; change these percentages for the subject matter you shoot. Composition and tonality heuristics are available with `--method local`, but sharpness is the default for speed and predictability.
 
 | Option | Effect |
 |---|---|
 | `[SOURCE]` or `--source-dir DIR` | Choose the source directory. Defaults to the current directory. |
-| `--method METHOD` | Choose `local`, `sharpness`, or `llm`. Defaults to `local`. |
-| `--top-percent N` | Keep up to the top `N` percent of scored candidates, rounded up. Default `20`. |
-| `--min-score N` | Require a score of at least `N` out of 100. Default `0`. |
-| `--stack-policy POLICY` | `skip` (default) scores ungrouped captures. `selected` also includes grouped captures whose XMP already has the `Select` label. `all` scores every capture. |
-| `--recursive` / `--no-recursive` | Include subdirectories in one combined ranking, using each folder's own stack manifest. Defaults to scanning the source directory only. |
-| `--debug` / `--dry-run` | Preview filenames and scores without writing labels. |
-| `--yes` / `-y` | Skip the source-directory confirmation and apply the operation. |
+| `--method sharpness\|local` | Choose the built-in filter. Defaults to `sharpness`. |
+| `--filter-name NAME`, `-f NAME` | Choose the local result file name. Defaults to the method name. Reusing a name resumes its cache; a name already tied to another method is rejected. |
+| `--select-percent N` / `--top-percent N` | Put a `Select` suggestion on the top `N` percent. Default `10`. Set to `0` to disable Select suggestions. |
+| `--reject-percent N` | Put a `Reject` suggestion on the bottom `N` percent. Default `20`. Set to `0` to disable Reject suggestions. |
+| `--min-score N` | Minimum score used when assigning the Select suggestion. Default `0`; Bridge's threshold prompt independently defaults to `50`. |
+| `--stack-policy skip\|selected\|all` | `skip` (default) evaluates ungrouped captures and skips members of multi-capture stacks. `selected` additionally evaluates a group only when one of its members already has the `Select` label. `all` evaluates every capture. A RAW/JPEG pair alone counts as one capture and remains eligible. |
+| `--recursive` / `--no-recursive` | Include subdirectories in one filter. Paths stay relative to the source folder. Defaults to the current folder only. |
+| `--rescore` / `--no-rescore` | Ignore existing complete scores and evaluate again. Defaults to reusing the cache. |
+| `--debug` / `--dry-run` | Show scores and suggestions, and update the filter cache, without changing Bridge or XMP labels. |
+| `--yes`, `-y` | Skip the displayed source-directory confirmation. |
 | `--help` | Show command usage. |
 
-#### Scoring methods
+### Agent-Editable Filters
 
-- `local` combines sharpness, composition heuristics, and tonal range.
-- `sharpness` scores fine edge detail.
-- `llm` sends resized JPEG previews to a vision model using an OpenAI-compatible Chat Completions endpoint. This also applies in dry-run mode.
+A built-in filter is one kind of filter. PicMan also provides a template for arbitrary agent work such as finding landscapes, portraits, or photos with a specific expression.
 
-The Select color label is stored as `XMP-xmp:Label`. PicMan embeds it in JPEG, HEIC, and other writable image formats. For proprietary RAW it uses an XMP sidecar. PicMan sets the label on both files of an accepted RAW + JPEG pair and preserves existing star ratings. RAW-only scoring requires an embedded preview that ExifTool can extract. Set the corresponding color label name to `Select` in Bridge's **Labels and Ratings** preferences if you use localized or customized label names.
+```bash
+# Create one JSON work queue plus a short prompt for the agent
+pm filter init --name landscapes --description "Select strong landscape photos" --prompt "Favor a clear subject, intentional composition, and usable tonal range. Add a short comment." --source-dir "./photos"
 
-Selection is additive. If you rerun a command with stricter settings, earlier `Select` labels can still appear in Bridge.
+# Check progress and recent filters
+pm filter list --source-dir "./photos"
+pm filter status --name landscapes --source-dir "./photos"
+```
 
-#### Vision API configuration
+| Option | Effect |
+|---|---|
+| `--name NAME`, `-n NAME` | Required filter name. |
+| `[SOURCE]` or `--source-dir DIR` | Folder represented by the filter. Defaults to the current directory. |
+| `--description TEXT` | One-line summary stored in the filter metadata. |
+| `--prompt TEXT` | Task instructions stored in JSON and `.prompt.md`; editable later. |
+| `--recursive` / `--no-recursive` | Include subdirectories as separate relative photo keys. Defaults to the current folder only. |
 
-The first run with `--method llm` creates a template and prints its location if configuration is missing. Fill in `[llm]` with your `endpoint`, `api_key`, and vision-capable `model`, then rerun the command. The endpoint accepts a base URL such as `https://api.openai.com/v1` or the full `/chat/completions` URL.
+The agent contract is deliberately open-ended. For each photo, an agent reads `.picman-filters/<name>.json`, changes the record's `status` to `complete`, and writes a JSON object into `result`. It may use any fields, for example:
 
-- Windows uses `%APPDATA%\PicMan\config.toml`.
-- macOS uses `~/Library/Application Support/PicMan/config.toml`.
-- Linux uses `$XDG_CONFIG_HOME/picman/config.toml` or `~/.config/picman/config.toml`.
+```json
+{
+  "schema": "picman.filter/v1",
+  "filter": {
+    "name": "landscapes",
+    "description": "Select strong landscape photos",
+    "prompt": "Favor a clear subject and usable tonal range.",
+    "method": "agent",
+    "recursive": false,
+    "apply_defaults": {}
+  },
+  "photos": {
+    "IMG_1001.JPG": {
+      "status": "complete",
+      "result": {
+        "score": 92,
+        "suggested_label": "Select",
+        "tags": ["landscape", "sunset"],
+        "comment": "Clear foreground and well-controlled highlights."
+      },
+      "updated_at": "2026-01-01T12:00:00+00:00"
+    },
+    "IMG_1002.CR3": {
+      "status": "pending",
+      "result": {},
+      "updated_at": null
+    }
+  }
+}
+```
+
+Paths are relative to the source folder and use `/`. Unprocessed records stay `pending`; failures use `error`. This makes long visual-review jobs resumable and lets multiple agents work on the same file without inventing a second metadata store.
+
+### Apply Filter Results in Adobe Bridge
+
+The same Startup Script provides both **Tools → PicMan: Import Stacks** and **Tools → PicMan: Apply Filter**. Choose a JSON file from `.picman-filters/`, then choose one mode in the Bridge prompt.
+
+| Mode | Behavior |
+|---|---|
+| `label` | Writes a Bridge color label from `suggested_label`, `label`, `tag`, or the first value in `tags`. It also appends `tags` to XMP Keywords and stores `comment` as `picman:Comment`. |
+| `threshold` | Writes a Bridge color label from the score threshold. Defaults are `Select` at or above the threshold and an empty label below it; both labels can be changed in the prompt. The initial threshold comes from `filter.apply_defaults.threshold.value`, which `pm select` sets to `50`. |
+| `stars` | Sorts scored results from highest to lowest and maps them to Bridge's 1–5 star ratings, keeping ties together. |
+| `rank` | Writes the descending ordinal position to `picman:Rank` metadata. |
+| `selection` | Changes only Bridge's current thumbnail selection. Thumbnails with scores at or above the threshold are selected and the other current selections are cleared. |
+
+Only records with `status: "complete"` are applied. Matching RAW and JPEG records are both processed when both are present and visible. Bridge selection itself is limited to thumbnails in the current content view; apply recursive filters one folder at a time when selection is required. Keyword writes require Bridge's bundled XMPScript library, and RAW keyword writes depend on the installed RAW handler supporting XMP updates. Missing files and write or selection failures appear in the completion summary.
+
+Filter files and stack manifests are PicMan's portable metadata inside the photo folder. Bridge remains the tool that materializes native stacks and applies label, rating, keyword, or selection state to the images.
 

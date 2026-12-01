@@ -3,6 +3,8 @@ import base64
 import io
 import json
 import shutil
+import subprocess
+from pathlib import Path
 
 import piexif
 from PIL import Image, ImageDraw
@@ -99,6 +101,7 @@ def test_select_caches_one_capture_result_for_both_raw_and_jpeg_assets(
     assert document["photos"]["同一张.NEF"]["status"] == "complete"
     assert document["photos"]["同一张.jpg"]["result"]["score"] == 77.5
     assert document["photos"]["同一张.NEF"]["result"]["score"] == 77.5
+    assert document["filter"]["apply_defaults"]["threshold"]["value"] == 50
     assert raw.read_bytes() == b"original raw data"
 
 
@@ -341,3 +344,14 @@ def test_select_applies_each_stack_policy_to_subdirectories(
         if line.strip() and line.strip()[0].isdigit()
     }
     assert shown == expected
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_bridge_startup_script_has_valid_javascript_syntax(tmp_path):
+    source = Path(__file__).parents[1] / "src" / "picman" / "picman_bridge.jsx"
+    script = tmp_path / "picman_bridge.js"
+    shutil.copyfile(source, script)
+    result = subprocess.run(
+        ["node", "--check", str(script)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr

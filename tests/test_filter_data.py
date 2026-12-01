@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
+from typer.testing import CliRunner
 
+from picman.main import app
 from picman.filter_data import (
     FILTER_SCHEMA,
     ensure_filter,
@@ -188,3 +190,37 @@ def test_update_requires_an_existing_photo_record(tmp_path):
     document = {"schema": FILTER_SCHEMA, "filter": {"name": "safe"}, "photos": {}}
     with pytest.raises(KeyError):
         update_photo_result(document, "missing.jpg", status="complete", result={})
+
+
+def test_filter_cli_creates_lists_and_inspects_agent_work(tmp_path):
+    _photo(tmp_path / "first.jpg")
+    runner = CliRunner()
+    created = runner.invoke(
+        app,
+        [
+            "filter",
+            "init",
+            "--name",
+            "portraits",
+            "--source-dir",
+            str(tmp_path),
+            "--description",
+            "Find portraits",
+            "--prompt",
+            "Mark clear portraits and add keywords.",
+        ],
+    )
+    assert created.exit_code == 0, created.output
+    result_path, prompt_path = filter_paths(tmp_path, "portraits")
+    assert result_path.exists() and prompt_path.exists()
+
+    listed = runner.invoke(app, ["filter", "list", "--source-dir", str(tmp_path)])
+    assert listed.exit_code == 0, listed.output
+    assert "portraits: 1 files" in listed.output
+
+    status = runner.invoke(
+        app,
+        ["filter", "status", "--name", "portraits", "--source-dir", str(tmp_path)],
+    )
+    assert status.exit_code == 0, status.output
+    assert "pending: 1" in status.output

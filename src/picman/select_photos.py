@@ -303,7 +303,7 @@ def select_photos(
             "threshold": {
                 "field": "score",
                 "operator": ">=",
-                "value": min_score,
+                "value": 50,
                 "selected_label": "Select",
                 "unselected_label": "Reject",
             },
