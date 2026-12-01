@@ -121,4 +121,3 @@
             skipped + " skipped, " + failedTop + " top thumbnails not set.");
     }
 }());
-
