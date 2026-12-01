@@ -118,10 +118,26 @@ The RAW/JPEG pair and its sidecars follow the same decision. If photos in one st
 ```bash
 pm group --debug
 pm group --source-dir "./photos" --select
+pm group --select --method local --debug
 pm group --source-dir "./photos" --seconds 20 --min-similarity 0.78 --recursive
 ```
 
-PicMan uses EXIF capture time and the visual similarity of the previews to group nearby photos. The default limits are 12 seconds from the first to the last shot and 0.81 similarity between every pair of captures. Higher similarity values make the grouping stricter. Same-folder, same-stem RAW and JPEG files count as one capture and stay together, including when the capture time is missing. The other undated photos remain available to `pm select`. Both commands scan the immediate directory by default.
+PicMan uses EXIF capture time and preview similarity to group nearby photos. Same-folder, same-stem RAW and JPEG files count as one capture and stay together, including when the capture time is missing.
+
+With **`--select`**, PicMan scores the captures within each resulting stack and marks one winner per stack `Select`. The winning capture goes first in the Bridge import plan. Its JPEG serves as the preferred preview when a RAW/JPEG pair is available. The default scoring method is **`sharpness`**. For full-directory culling, use `pm select` below.
+
+| Option | Effect |
+|---|---|
+| `[SOURCE]` or `--source-dir DIR` | Choose the source directory. Defaults to the current directory. |
+| `--seconds N` | Maximum span in seconds between the earliest and latest capture in a stack. Default `12`. |
+| `--min-similarity N` | Minimum preview similarity for every pair in a stack. Default `0.81`. Higher values make grouping stricter. |
+| `--select` / `--no-select` | Choose and label a winner in each stack with `--select`. Defaults to grouping only. |
+| `--method METHOD` | Scoring method for `--select`. Choose `sharpness`, `local`, or `llm`. Defaults to `sharpness`. The time and similarity options set group membership. |
+| `--recursive` / `--no-recursive` | Include subdirectories and build separate stacks in each directory. Defaults to scanning the source directory only. |
+| `--debug` / `--dry-run` | Preview stacks and any winners without writing a manifest or labels. |
+| `--yes` / `-y` | Skip the source-directory confirmation and apply the operation. |
+| `--bridge-script FILE.jsx` | Export the Bridge import script to the given file as a standalone action. |
+| `--help` | Show command usage. |
 
 PicMan writes `.picman-stacks.txt` in each folder with proposed stacks. Adobe Bridge creates the native stacks when you import this plan.
 
@@ -129,25 +145,38 @@ PicMan writes `.picman-stacks.txt` in each folder with proposed stacks. Adobe Br
 2. In Bridge, open **Preferences → Startup Scripts → Reveal My Startup Scripts**. Copy the exported script to that folder and restart Bridge. Enable the script if Bridge prompts you.
 3. Open the photo folder in Bridge, clear any active filters, and run **Tools → PicMan: Import Stacks**. For a recursive scan, run it in each folder with a manifest. The importer preserves existing stacks and skips proposals that overlap them.
 
-With `--select`, PicMan scores each capture within its stack, writes the Select label to the highest-scoring capture, and puts its preferred preview first in the import plan. The default preview for a RAW + JPEG pair is the JPEG.
-
 ### Automatically Select Photos
 
 ```bash
 pm select --debug
+pm select --stack-policy selected --debug
 pm select --source-dir "./photos" --method sharpness --top-percent 10 --min-score 50
 pm select --source-dir "./photos" --method llm --min-score 75
 ```
 
-`pm select` ranks the entire directory and labels the top 20% of scorable captures by default, rounded up. Adjust the proportion with `--top-percent` and set a minimum score between 0 and 100 with `--min-score`. `--dry-run` displays the selected filenames and scores before writing labels.
+`pm select` ranks eligible captures together. By default, it scores ungrouped captures and skips members of multi-capture stacks listed in `.picman-stacks.txt`. RAW/JPEG pairs count as one capture, so a stack that contains just a RAW/JPEG pair remains eligible.
 
-Both commands support the same `--method` options.
+| Option | Effect |
+|---|---|
+| `[SOURCE]` or `--source-dir DIR` | Choose the source directory. Defaults to the current directory. |
+| `--method METHOD` | Choose `local`, `sharpness`, or `llm`. Defaults to `local`. |
+| `--top-percent N` | Keep up to the top `N` percent of scored candidates, rounded up. Default `20`. |
+| `--min-score N` | Require a score of at least `N` out of 100. Default `0`. |
+| `--stack-policy POLICY` | `skip` (default) scores ungrouped captures. `selected` also includes grouped captures whose XMP already has the `Select` label. `all` scores every capture. |
+| `--recursive` / `--no-recursive` | Include subdirectories in one combined ranking, using each folder's own stack manifest. Defaults to scanning the source directory only. |
+| `--debug` / `--dry-run` | Preview filenames and scores without writing labels. |
+| `--yes` / `-y` | Skip the source-directory confirmation and apply the operation. |
+| `--help` | Show command usage. |
+
+#### Scoring methods
 
 - `local` combines sharpness, composition heuristics, and tonal range.
 - `sharpness` scores fine edge detail.
 - `llm` sends resized JPEG previews to a vision model using an OpenAI-compatible Chat Completions endpoint. This also applies in dry-run mode.
 
 The Select color label is stored as `XMP-xmp:Label`. PicMan embeds it in JPEG, HEIC, and other writable image formats. For proprietary RAW it uses an XMP sidecar. PicMan sets the label on both files of an accepted RAW + JPEG pair and preserves existing star ratings. RAW-only scoring requires an embedded preview that ExifTool can extract. Set the corresponding color label name to `Select` in Bridge's **Labels and Ratings** preferences if you use localized or customized label names.
+
+Selection is additive. If you rerun a command with stricter settings, earlier `Select` labels can still appear in Bridge.
 
 #### Vision API configuration
 
