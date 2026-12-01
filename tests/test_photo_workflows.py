@@ -55,7 +55,9 @@ def test_group_requires_both_similarity_and_time_and_keeps_raw_with_jpeg(tmp_pat
     manifest = tmp_path / ".picman-stacks.txt"
     assert not manifest.exists()
 
-    result = runner.invoke(app, ["group", str(tmp_path), "--seconds", "8"])
+    result = runner.invoke(
+        app, ["group", "--source-dir", str(tmp_path), "--seconds", "8", "--yes"]
+    )
     assert result.exit_code == 0, result.output
     assert manifest.read_text().splitlines() == [
         "PICMAN_STACKS_V1",
@@ -78,7 +80,14 @@ def test_select_writes_embedded_jpeg_and_raw_sidecar_without_discarding_rating(
     assert result.returncode == 0
     photos = discover_photos(tmp_path)
     assert len(photos) == 1
-    command = ["select", str(tmp_path), "--method", "sharpness"]
+    command = [
+        "select",
+        "--source-dir",
+        str(tmp_path),
+        "--method",
+        "sharpness",
+        "--yes",
+    ]
     runner = CliRunner()
     for _ in range(2):
         result = runner.invoke(app, command)
@@ -134,3 +143,116 @@ def test_llm_sends_resized_image_to_configured_chat_endpoint(monkeypatch):
         )
         == 81.5
     )
+
+
+@pytest.mark.parametrize("command", ["group", "select"])
+def test_photo_commands_confirm_resolved_current_directory(
+    tmp_path, monkeypatch, command
+):
+    monkeypatch.chdir(tmp_path)
+    _write_jpeg(tmp_path / "first.jpg")
+    _write_jpeg(tmp_path / "second.jpg", 1)
+    runner = CliRunner()
+    declined = runner.invoke(app, [command], input="n\n")
+    assert declined.exit_code == 0
+    assert f"Source: {tmp_path}" in declined.output
+    assert "Process?" in declined.output and "Abort" in declined.output
+    assert "PICMAN_STACKS_V1" not in declined.output
+    assert not (tmp_path / ".picman-stacks.txt").exists()
+
+    preview = runner.invoke(app, [command, "--debug"])
+    assert preview.exit_code == 0, preview.output
+    assert "Process?" not in preview.output
+    assert not (tmp_path / ".picman-stacks.txt").exists()
+
+
+def test_date_moves_stack_and_sidecars_using_earliest_capture_day(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    target = tmp_path / "target"
+    day = target / "2025-08-31"
+    day.mkdir(parents=True)
+    _write_jpeg(source / "first.jpg", -1)
+    _write_jpeg(source / "after midnight.jpg", 1)
+    (source / "first.CR3").write_bytes(b"raw")
+    (source / "first.jpg.XMP").write_bytes(b"xmp")
+    (source / ".picman-stacks.txt").write_text(
+        "PICMAN_STACKS_V1\nafter%20midnight.jpg\tfirst.jpg\tfirst.CR3\n"
+    )
+    for filename in ("existing.jpg", "existing2.jpg"):
+        _write_jpeg(day / filename)
+    dest_manifest = day / ".picman-stacks.txt"
+    dest_manifest.write_text("PICMAN_STACKS_V1\nexisting.jpg\texisting2.jpg\n")
+
+    runner = CliRunner()
+    args = ["date", "--source-dir", str(source), "--target-dir", str(target)]
+    debug = runner.invoke(app, [*args, "--debug"])
+    assert debug.exit_code == 0, debug.output
+    assert (source / "first.jpg").exists()
+
+    # A collision with any member keeps the complete stack at its source.
+    (day / "first.CR3").write_bytes(b"existing RAW")
+    skipped = runner.invoke(app, args, input="y\n\n")
+    assert skipped.exit_code == 0, skipped.output
+    assert "Skipping" in skipped.output
+    assert (source / "after midnight.jpg").exists()
+    assert "after%20midnight.jpg" not in dest_manifest.read_text()
+    (day / "first.CR3").unlink()
+
+    moved = runner.invoke(app, args, input="y\n\n")
+    assert moved.exit_code == 0, moved.output
+    assert {file.name for file in source.iterdir()} == {".picman-stacks.txt"}
+    assert (source / ".picman-stacks.txt").read_text() == "PICMAN_STACKS_V1\n"
+    assert (day / "first.jpg.XMP").read_bytes() == b"xmp"
+    assert (day / "first.CR3").read_bytes() == b"raw"
+    assert dest_manifest.read_text().splitlines() == [
+        "PICMAN_STACKS_V1",
+        "existing.jpg\texisting2.jpg",
+        "after%20midnight.jpg\tfirst.jpg\tfirst.CR3",
+    ]
+
+
+@pytest.mark.skipif(
+    not shutil.which("exiftool"), reason="ExifTool is required to set an embedded label"
+)
+def test_rate_keeps_select_pair_and_redistributes_mixed_stack(tmp_path):
+    for name in ("picked.jpg", "unrated.jpg", "unrated2.jpg"):
+        _write_jpeg(tmp_path / name)
+    (tmp_path / "picked.NEF").write_bytes(b"raw")
+    result = run_exiftool(
+        ["-XMP-xmp:Label=Select", "-overwrite_original"], [tmp_path / "picked.jpg"]
+    )
+    assert result.returncode == 0
+    manifest = tmp_path / ".picman-stacks.txt"
+    manifest.write_text(
+        "PICMAN_STACKS_V1\npicked.jpg\tpicked.NEF\tunrated.jpg\tunrated2.jpg\n"
+    )
+    result = CliRunner().invoke(app, ["rate", "--source-dir", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "picked.NEF").read_bytes() == b"raw"
+    assert manifest.read_text().splitlines() == [
+        "PICMAN_STACKS_V1",
+        "picked.jpg\tpicked.NEF",
+    ]
+    assert (tmp_path / "pending" / ".picman-stacks.txt").read_text().splitlines() == [
+        "PICMAN_STACKS_V1",
+        "unrated.jpg\tunrated2.jpg",
+    ]
+
+
+def test_type_carries_photo_stack_for_video_pairs(tmp_path):
+    for name in ("clip1", "clip2"):
+        _write_jpeg(tmp_path / f"{name}.jpg")
+        (tmp_path / f"{name}.mp4").write_bytes(b"video")
+    manifest = tmp_path / ".picman-stacks.txt"
+    manifest.write_text("PICMAN_STACKS_V1\nclip2.jpg\tclip1.jpg\n")
+    result = CliRunner().invoke(
+        app, ["type", "--source-dir", str(tmp_path)], input="y\n"
+    )
+    assert result.exit_code == 0, result.output
+    assert manifest.read_text() == "PICMAN_STACKS_V1\n"
+    assert (tmp_path / "Videos" / "clip1.mp4").exists()
+    assert (tmp_path / "Videos" / ".picman-stacks.txt").read_text().splitlines() == [
+        "PICMAN_STACKS_V1",
+        "clip2.jpg\tclip1.jpg",
+    ]

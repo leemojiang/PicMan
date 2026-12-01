@@ -15,14 +15,14 @@ PicMan is a Python command-line tool for organizing photos by date, file type, o
 
 ### Video File Management
 - Identifies and moves video files (and related files) into a dedicated "Videos" folder
-- Supports common video formats (MP4, MOV, MKV)
+- Moves MP4 and MKV by default. Use `--suffix` for other formats.
 - Preserves file relationships by moving files with the same base name
 
 ### Rating and Tag Management
 - Organizes photos based on ratings 
 - Automatically moves files with rating "-1" or tag "Reject" to a "delete" folder
 - Automatically moves files without rating to a "pending" folder
-- Supports reading metadata from both image EXIF and Adobe Bridge XML files
+- Reads embedded XMP and Adobe Bridge sidecar metadata
 
 ## Installation
 ```bash
@@ -61,7 +61,9 @@ uv sync
 
 ## Usage
 
-PicMan can be used with the `pm` command after installation, use `pm command --help` for more information.
+Run `pm <command> --help` for the available options. All commands use the current directory by default and accept `--source-dir` to choose another directory. Quote paths with spaces. For example, `pm group --source-dir "E:\Photos\Shoot 01" --debug` uses a Windows drive path. The colon belongs to the drive letter.
+
+`date`, `type`, `group`, and `select` display the resolved source directory and ask before processing. `--debug` previews the operation without asking or moving photos. `group` and `select` also accept `--dry-run` for previews and `--yes` to confirm the displayed source in scripts.
 
 ### Organize Photos by Date
 
@@ -70,13 +72,15 @@ PicMan can be used with the `pm` command after installation, use `pm command --h
 pm date 
 
 # Specify source and target directories
-pm date /path/to/photos /path/to/destination
+pm date --source-dir "./photos" --target-dir "./sorted"
 
 # Enable debug mode (shows operations without moving files)
 pm date --debug
 ```
 
 During execution, you'll be prompted to confirm the operation and optionally provide a camera model to include in the folder names.
+
+When a directory has a PicMan stack manifest, `date` moves each stack together with its RAW/JPEG pairs and XMP sidecars. It uses the earliest available capture date in the stack, so a stack that spans midnight stays together. If the stack has no usable capture date, it falls back to file timestamps. A filename collision skips the full stack. The destination manifest retains the representative and any existing stacks in that folder.
 
 ### Organize Videos by File Type
 
@@ -88,7 +92,7 @@ pm type
 pm type --debug
 ```
 
-This command will identify files with specified extensions (default: .mkv, .mp4, .mov) and move them, along with any related files sharing the same base name, to a "Videos" subfolder.
+This command moves files with the default suffixes `.mkv` and `.mp4`, along with related files sharing the same base name, into `Videos`. When a related photo is in a PicMan stack, the manifest follows the moved members.
 
 ### Organize Photos by Rating
 
@@ -100,17 +104,21 @@ pm rate
 pm rate --debug
 ```
 
-This command reads EXIF data from images and Adobe Bridge XMP files to organize photos based on ratings:
-- Files with rating "-1" or "Reject" are moved to a "delete" subfolder
-- Files without rating are moved to a "pending" subfolder
-- Other files remain in their original location
+This command reads ratings and labels from images and sidecars.
+
+- Captures with a positive star rating stay in the source folder.
+- Captures with a rating of `-1` or the `Reject` label go to `delete` when the capture has no positive rating.
+- Captures with the `Select` label stay in the source folder.
+- Remaining unrated captures go to `pending`.
+
+The RAW/JPEG pair and its sidecars follow the same decision. If photos in one stack go to different folders, each folder's manifest retains the members it received when at least two remain together. Open the destination folder in Bridge and import its updated manifest to recreate native stacks after moving files.
 
 ### Group Similar Photos in Adobe Bridge
 
 ```bash
-pm group "/path/to/photos" --dry-run
-pm group "/path/to/photos" --select
-pm group "/path/to/photos" --seconds 20 --min-similarity 0.78 --recursive
+pm group --debug
+pm group --source-dir "./photos" --select
+pm group --source-dir "./photos" --seconds 20 --min-similarity 0.78 --recursive
 ```
 
 PicMan uses EXIF capture time and the visual similarity of the previews to group nearby photos. The default limits are 12 seconds from the first to the last shot and 0.81 similarity between every pair of captures. Higher similarity values make the grouping stricter. Same-folder, same-stem RAW and JPEG files count as one capture and stay together, including when the capture time is missing. The other undated photos remain available to `pm select`. Both commands scan the immediate directory by default.
@@ -126,9 +134,9 @@ With `--select`, PicMan scores each capture within its stack, writes the Select 
 ### Automatically Select Photos
 
 ```bash
-pm select "/path/to/photos" --dry-run
-pm select "/path/to/photos" --method sharpness --top-percent 10 --min-score 50
-pm select "/path/to/photos" --method llm --min-score 75
+pm select --debug
+pm select --source-dir "./photos" --method sharpness --top-percent 10 --min-score 50
+pm select --source-dir "./photos" --method llm --min-score 75
 ```
 
 `pm select` ranks the entire directory and labels the top 20% of scorable captures by default, rounded up. Adjust the proportion with `--top-percent` and set a minimum score between 0 and 100 with `--min-score`. `--dry-run` displays the selected filenames and scores before writing labels.

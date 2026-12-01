@@ -5,20 +5,22 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from importlib.resources import files
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Annotated
-from urllib.parse import quote
 
 from PIL import Image
 import typer
 from tqdm import tqdm
 
+from .cli_paths import (
+    SourceArgument,
+    SourceOption,
+    YesOption,
+    confirm_paths,
+    resolve_source,
+)
 from .photos import Photo, PreviewError, discover_photos, load_preview
 from .select_photos import label_photos, rank_photos, scoring_config
-
-
-_MANIFEST = ".picman-stacks.txt"
-_HEADER = "PICMAN_STACKS_V1"
+from .stack_manifest import MANIFEST_NAME, write_stacks
 
 
 @dataclass(frozen=True)
@@ -115,37 +117,6 @@ def group_similar(
     return stacks
 
 
-def write_manifests(by_directory: dict[Path, list[tuple[Path, ...]]]) -> None:
-    for directory, stacks in by_directory.items():
-        path = directory / _MANIFEST
-        if path.is_symlink():
-            raise ValueError(f"无法写入指向其他文件的堆栈清单 {path}。")
-        if path.exists():
-            with path.open("r", encoding="utf-8") as original:
-                if original.readline().rstrip() != _HEADER:
-                    raise ValueError(f"{path} 已存在，请先处理其中的内容。")
-        elif not stacks:
-            continue
-
-        temporary = None
-        try:
-            with NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=directory, delete=False
-            ) as stream:
-                temporary = Path(stream.name)
-                stream.write(_HEADER + "\n")
-                for members in stacks:
-                    stream.write(
-                        "\t".join(quote(asset.name, safe="") for asset in members)
-                        + "\n"
-                    )
-            temporary.replace(path)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-        typer.echo(f"已写入 {path}")
-
-
 def export_bridge_script(path: Path) -> None:
     content = files("picman").joinpath("picman_bridge.jsx").read_bytes()
     try:
@@ -158,9 +129,7 @@ def export_bridge_script(path: Path) -> None:
 
 
 def group_photos(
-    source_dir: Annotated[
-        Path, typer.Argument(exists=True, file_okay=False, resolve_path=True)
-    ] = Path("."),
+    source: SourceArgument = None,
     seconds: Annotated[
         float, typer.Option(min=0, max=86400, help="同组首尾拍摄时间最大间隔（秒）。")
     ] = 12,
@@ -178,7 +147,7 @@ def group_photos(
         bool, typer.Option(help="扫描子目录，每个目录分别建立堆栈。")
     ] = False,
     dry_run: Annotated[
-        bool, typer.Option("--dry-run", "--debug", help="预览堆栈和代表照片。")
+        bool, typer.Option("--debug", "--dry-run", help="预览堆栈和代表照片。")
     ] = False,
     bridge_script: Annotated[
         Path | None,
@@ -187,10 +156,15 @@ def group_photos(
             help="只导出 Bridge 的一次性安装脚本到指定 .jsx 路径。",
         ),
     ] = None,
+    source_dir: SourceOption = None,
+    yes: YesOption = False,
 ):
     try:
         if bridge_script is not None:
             export_bridge_script(bridge_script)
+            return
+        source_dir = resolve_source(source, source_dir)
+        if not confirm_paths(source_dir, debug=dry_run, yes=yes):
             return
         config = scoring_config(method) if select else None
         photos = discover_photos(source_dir, recursive=recursive)
@@ -215,7 +189,9 @@ def group_photos(
                 "  " + ", ".join(str(path.relative_to(source_dir)) for path in members)
             )
         if not dry_run:
-            write_manifests(manifests)
+            for directory, members in manifests.items():
+                if write_stacks(directory, members):
+                    typer.echo(f"已写入 {directory / MANIFEST_NAME}")
             label_photos(representatives)
     except (OSError, RuntimeError, ValueError) as exc:
         typer.echo(str(exc), err=True)

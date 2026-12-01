@@ -1,12 +1,18 @@
 """Automatically select photos after scoring the captures in a directory."""
 
 from math import ceil
-from pathlib import Path
 from typing import Annotated
 
 import typer
 from tqdm import tqdm
 
+from .cli_paths import (
+    SourceArgument,
+    SourceOption,
+    YesOption,
+    confirm_paths,
+    resolve_source,
+)
 from .llm_config import LLMConfig, load_llm_config
 from .photo_metadata import write_select_labels
 from .photo_scoring import SCORING_METHODS, score_photo
@@ -46,9 +52,7 @@ def label_photos(photos: list[Photo]) -> None:
 
 
 def select_photos(
-    source_dir: Annotated[
-        Path, typer.Argument(exists=True, file_okay=False, resolve_path=True)
-    ] = Path("."),
+    source: SourceArgument = None,
     method: Annotated[
         str, typer.Option(help="评分方式：local、sharpness 或 llm。")
     ] = "local",
@@ -59,10 +63,15 @@ def select_photos(
     recursive: Annotated[bool, typer.Option(help="同时扫描子目录。")] = False,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", "--debug", help="显示入选结果，预览模式不写标签。"),
+        typer.Option("--debug", "--dry-run", help="显示入选结果，预览模式不写标签。"),
     ] = False,
+    source_dir: SourceOption = None,
+    yes: YesOption = False,
 ):
     try:
+        source_dir = resolve_source(source, source_dir)
+        if not confirm_paths(source_dir, debug=dry_run, yes=yes):
+            return
         config = scoring_config(method)
         photos = discover_photos(
             source_dir, recursive=recursive, read_capture_times=False
