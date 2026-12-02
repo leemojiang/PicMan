@@ -1,4 +1,4 @@
-"""CLI commands for portable, agent-editable photo filters."""
+"""Read-only CLI views for agent-authored photo filters."""
 
 from typing import Annotated
 
@@ -9,7 +9,7 @@ from .filter_data import FILTER_DIR, filter_paths, new_filter, read_filter
 
 
 filter_app = typer.Typer(
-    no_args_is_help=True, help="创建、查看和检查可交给 agent 处理的照片 filter。"
+    no_args_is_help=True, help="查看和检查 agent 创建的照片 filter。"
 )
 
 
@@ -29,7 +29,7 @@ def init_filter(
         str,
         typer.Option(
             "--prompt",
-            help="交给 agent 的任务说明；留空后可编辑生成的 .prompt.md。",
+            help="交给 agent 的任务说明；保存在 JSON 的 filter.prompt。",
         ),
     ] = "",
     recursive: Annotated[
@@ -37,7 +37,7 @@ def init_filter(
     ] = False,
     source_dir: SourceOption = None,
 ):
-    """创建一个待 agent 处理的 filter JSON 和简短 prompt。"""
+    """创建一个待 agent 处理的 filter JSON 工作记录。"""
     try:
         source = resolve_source(source, source_dir)
         document = new_filter(
@@ -48,12 +48,14 @@ def init_filter(
             method="agent",
             recursive=recursive,
         )
-        result_file, prompt_file = filter_paths(source, name)
+        result_file, _legacy_prompt_file = filter_paths(source, name)
         typer.echo(
             f"已创建 {result_file}（{len(document['photos'])} 个照片文件，状态 pending）"
         )
-        typer.echo(f"任务说明: {prompt_file}")
-        typer.echo("让 agent 阅读这两份文件，按 prompt 填写 photos[*].result。")
+        typer.echo("任务说明保存在 JSON 的 filter.prompt。")
+        typer.echo(
+            "Agent 可按照 skills/picman-filter/SKILL.md 填写 photos[*].result。"
+        )
     except (OSError, ValueError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from None
@@ -70,7 +72,7 @@ def list_filters(
         files = sorted(directory.glob("*.json")) if directory.exists() else []
         if not files:
             typer.echo(
-                f"Source: {source}\n没有 filter。先运行 pm filter init --name <名称>。"
+                f"Source: {source}\n没有 filter。自定义 filter 由 agent 按 skill 创建。"
             )
             return
         typer.echo(f"Source: {source}")
@@ -108,7 +110,13 @@ def filter_status(
         records = document["photos"].values()
         typer.echo(f"Source: {source}")
         typer.echo(f"Results: {result_file}")
-        typer.echo(f"Prompt: {prompt_file}")
+        prompt_text = document["filter"].get("prompt")
+        if isinstance(prompt_text, str) and prompt_text.strip():
+            typer.echo("Instructions: filter.prompt in the JSON file")
+        else:
+            typer.echo("Instructions: not set in filter.prompt")
+        if prompt_file.exists():
+            typer.echo(f"Legacy prompt sidecar: {prompt_file}")
         typer.echo(f"Method: {document['filter'].get('method', 'custom')}")
         for status in ("pending", "complete", "error"):
             typer.echo(
@@ -122,8 +130,5 @@ def filter_status(
         raise typer.Exit(1) from None
 
 
-filter_app.command("init", help="创建待 agent 处理的 filter JSON 和 prompt。")(
-    init_filter
-)
 filter_app.command("list", help="列出当前目录中的 filter。")(list_filters)
 filter_app.command("status", help="查看一个 filter 的处理状态。")(filter_status)

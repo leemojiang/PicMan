@@ -1,4 +1,5 @@
-/* Install in Adobe Bridge's Startup Scripts folder. */
+#target bridge
+/* Keep this startup script ASCII for Bridge's Windows startup loader. */
 (function () {
     if (typeof MenuElement === "undefined" || typeof app === "undefined") return;
 
@@ -20,6 +21,16 @@
         return stack && stack.isValid() ? stack : null;
     }
 
+    function withoutTrailingSlash(path) {
+        return path.charAt(path.length - 1) === "/" ? path.slice(0, -1) : path;
+    }
+
+    function isPathSegment(name) {
+        return name && name !== "." && name !== ".." &&
+            name.indexOf("/") === -1 && name.indexOf("\\") === -1 &&
+            !/[\x00-\x1f\x7f]/.test(name);
+    }
+
     function importStacks() {
         var doc = app.document;
         var folder = doc && doc.presentationPath && new Folder(doc.presentationPath);
@@ -27,7 +38,7 @@
             alert("PicMan: Open a filesystem folder in Bridge first.");
             return;
         }
-        var base = folder.absoluteURI.replace(/\/$/, "") + "/";
+        var base = withoutTrailingSlash(folder.absoluteURI) + "/";
         var manifest = new File(base + ".picman-stacks.txt");
         manifest.encoding = "UTF-8";
         if (!manifest.exists || !manifest.open("r")) {
@@ -65,7 +76,7 @@
             try {
                 for (j = 0; j < encoded.length; j++) {
                     var name = decodeURIComponent(encoded[j]);
-                    if (!name || name === "." || name === ".." || /[\\\/\x00-\x1f\x7f]/.test(name)) break;
+                    if (!isPathSegment(name)) break;
                     var file = new File(base + encoded[j]);
                     var index = "$" + file.fsName;
                     if (!byPath[index] || requested[index]) break;
@@ -128,7 +139,7 @@
     }
 
     function normalizePath(path) {
-        return String(path).replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
+        return withoutTrailingSlash(String(path).split("\\").join("/")).toLowerCase();
     }
 
     function collectThumbnails(doc) {
@@ -156,9 +167,9 @@
         if (!source) throw new Error("Filter JSON needs a results, photos, or files field.");
         if (data.photos && !(source instanceof Array)) {
             for (name in source) {
-                if (source.hasOwnProperty(name) && source[name] && source[name].status === "complete") {
+                if (Object.prototype.hasOwnProperty.call(source, name) && source[name] && source[name].status === "complete") {
                     value = source[name].result || {};
-                    rows.push({ key: name, value: value });
+                    rows.push({ key: name, value: value, relativeKey: true });
                 }
             }
         } else if (source instanceof Array) {
@@ -177,12 +188,31 @@
         return rows;
     }
 
-    function resolveRowPath(root, key, row) {
-        var path = row.path || row.relative_path || row.file || row.filename || key;
+    function hasDrivePrefix(path) {
+        var first = path.charCodeAt(0);
+        return path.charAt(1) === ":" &&
+            ((first >= 65 && first <= 90) || (first >= 97 && first <= 122));
+    }
+
+    function resolveRowPath(root, entry) {
+        if (entry.relativeKey) {
+            // In v1, task-specific result fields cannot override the asset key.
+            var key = entry.key, parts = key.split("/"), i;
+            if (hasDrivePrefix(key)) return "";
+            for (i = 0; i < parts.length; i++) {
+                if (!isPathSegment(parts[i])) return "";
+            }
+            return root + "/" + key;
+        }
+        var row = entry.value;
+        var path = row.path || row.relative_path || row.file || row.filename || entry.key;
         if (!path) return "";
         path = String(path);
-        if (/^[a-zA-Z]:[\\/]|^\\\\|^\//.test(path)) return normalizePath(path);
-        return normalizePath(root + "/" + path);
+        // ExtendScript rejects some regex literals that mix the two separators.
+        var separator = path.charAt(2);
+        if (path.charAt(0) === "/" || path.indexOf("\\\\") === 0 ||
+            (hasDrivePrefix(path) && (separator === "/" || separator === "\\"))) return path;
+        return root + "/" + path;
     }
 
     function rowIsSelected(row, threshold) {
@@ -230,7 +260,6 @@
         var label = row.suggested_label;
         if (label === undefined) label = row.label;
         if (label === undefined) label = row.tag;
-        if (label === undefined && row.tags instanceof Array && row.tags.length) label = row.tags[0];
         if (label !== undefined) thumbnail.label = String(label);
         var md = thumbnail.synchronousMetadata;
         if (md && row.comment !== undefined) {
@@ -357,7 +386,7 @@
         catch (rowsError) { alert("PicMan: " + rowsError.message); return; }
 
         var mode = prompt(
-            "Choose apply mode:\nlabel = write suggested labels, tags and comments\nthreshold = write Select/Reject labels from a score threshold\nstars = map score order to 1–5 stars\nrank = write PicMan Rank metadata\nselection = only select matching thumbnails in Bridge\n\nEnter label, threshold, stars, rank, or selection:",
+            "Choose apply mode:\nlabel = write suggested labels, tags and comments\nthreshold = write Select/Reject labels from a score threshold\nstars = map score order to 1-5 stars\nrank = write PicMan Rank metadata\nselection = only select matching thumbnails in Bridge\n\nEnter label, threshold, stars, rank, or selection:",
             "label"
         );
         if (!mode) return;
@@ -391,8 +420,9 @@
         var byPath = collectThumbnails(doc), matched = [], missing = 0, i, row, thumbnail, path;
         for (i = 0; i < rows.length; i++) {
             row = rows[i];
-            path = resolveRowPath(root, row.key, row.value);
-            thumbnail = byPath[path];
+            path = resolveRowPath(root, row);
+            if (!path) { missing++; continue; }
+            thumbnail = byPath[normalizePath(path)];
             if (!thumbnail) {
                 var diskFile = new File(path);
                 if (diskFile.exists) thumbnail = new Thumbnail(diskFile);
@@ -415,8 +445,10 @@
             changed = matched.length;
         } else if (mode === "threshold") {
             for (i = 0; i < matched.length; i++) {
+                var score = matched[i].row.score;
+                if (typeof score !== "number" || !isFinite(score)) continue;
                 try {
-                    var rowLabel = typeof matched[i].row.score === "number" && matched[i].row.score >= threshold ? selectedLabel : unselectedLabel;
+                    var rowLabel = score >= threshold ? selectedLabel : unselectedLabel;
                     matched[i].thumbnail.label = rowLabel;
                     matched[i].thumbnail.refresh();
                     changed++;

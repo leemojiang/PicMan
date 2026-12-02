@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PicMan filter v1",
+  "description": "A resumable PicMan photo-filter work record. Photo keys are source-relative paths using forward slashes.",
+  "type": "object",
+  "required": [
+    "schema",
+    "filter",
+    "photos"
+  ],
+  "properties": {
+    "schema": {
+      "const": "picman.filter/v1",
+      "description": "Versioned PicMan filter schema identifier."
+    },
+    "filter": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "description": "Filter name and default JSON filename stem. Standalone agent filters use task-YYYYMMDD-HHMMSS, with -2, -3, and so on added on name collisions."
+        },
+        "description": {
+          "type": "string",
+          "description": "Short summary of the filter's goal."
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Complete agent-facing task instructions. This replaces generated .prompt.md sidecars for new filters."
+        },
+        "method": {
+          "type": "string",
+          "description": "Producer identifier, for example agent, sharpness, or local."
+        },
+        "recursive": {
+          "type": "boolean",
+          "description": "Whether the source-relative photo list includes subdirectories."
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "apply_defaults": {
+          "type": "object",
+          "description": "Optional Bridge defaults. Unknown future keys are preserved.",
+          "properties": {
+            "threshold": {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "string"
+                  ],
+                  "description": "Initial numeric score threshold; Bridge converts it with Number()."
+                },
+                "selected_label": {
+                  "type": "string",
+                  "description": "Label applied to numeric-scored rows at or above the threshold."
+                },
+                "unselected_label": {
+                  "type": "string",
+                  "description": "Label applied to numeric-scored rows below the threshold. An empty string clears the label."
+                }
+              },
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "photos": {
+      "type": "object",
+      "description": "Map from canonical source-relative asset paths to photo records.",
+      "propertyNames": {
+        "pattern": "^(?![A-Za-z]:)(?!/)(?!.*//)(?!.*(?:^|/)\\.\\.?(?:/|$))(?!.*/$)[^\\\\\\u0000-\\u001f\\u007f]+$",
+        "description": "Canonical relative path with / separators. Empty segments, dot segments, drive prefixes, backslashes, and control characters are invalid."
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/photoRecord"
+      }
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "photoRecord": {
+      "type": "object",
+      "required": [
+        "status",
+        "result"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "pending",
+            "complete",
+            "error"
+          ],
+          "description": "Work state for this photo asset."
+        },
+        "result": {
+          "type": "object",
+          "description": "Task-specific result. Bridge reads the fields below and preserves additional fields for other consumers.",
+          "properties": {
+            "score": {
+              "type": "number",
+              "description": "Numeric score used by threshold, stars, rank, and selection modes."
+            },
+            "suggested_label": {
+              "type": "string",
+              "description": "Explicit Bridge color label. Empty string clears the label."
+            },
+            "label": {
+              "type": "string",
+              "description": "Explicit Bridge color label alias. Empty string clears the label."
+            },
+            "tag": {
+              "type": "string",
+              "deprecated": true,
+              "description": "Legacy singular color-label alias. New filters should use suggested_label, label, or tags."
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "XMP keywords appended by Bridge. Tags do not set a color label."
+            },
+            "comment": {
+              "type": "string",
+              "description": "Short explanation stored as PicMan comment metadata in label mode."
+            },
+            "rank": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Optional precomputed descending rank."
+            },
+            "percentile": {
+              "type": "number",
+              "description": "Optional precomputed percentile."
+            },
+            "select": {
+              "type": "boolean",
+              "description": "Optional direct selection hint for Bridge selection mode."
+            },
+            "error": {
+              "type": "string",
+              "description": "Short failure explanation for an errored record."
+            }
+          },
+          "additionalProperties": true
+        },
+        "updated_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "description": "Last result update time, or null for untouched work."
+        },
+        "error": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional record-level failure explanation."
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

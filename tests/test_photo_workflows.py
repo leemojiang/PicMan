@@ -1,20 +1,22 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import base64
 import io
 import json
 import shutil
 import subprocess
-from pathlib import Path
 
 import piexif
 from PIL import Image, ImageDraw, ImageFilter
 import pytest
+from typer import Typer
 from typer.testing import CliRunner
 
+from picman.filter_data import read_filter
 from picman.llm_config import LLMConfig
 from picman.main import app
 from picman.photo_metadata import run_exiftool
 from picman.photo_scoring import score_photo
+from picman.select_photos import select_photos
 
 
 def _write_jpeg(path, seconds=0, *, different=False):
@@ -37,6 +39,12 @@ def _write_jpeg(path, seconds=0, *, different=False):
     image.save(path, exif=exif)
 
 
+def _invoke_internal_select(args):
+    internal_app = Typer()
+    internal_app.command()(select_photos)
+    return CliRunner().invoke(internal_app, args)
+
+
 def test_group_requires_both_similarity_and_time_and_keeps_raw_with_jpeg(tmp_path):
     _write_jpeg(tmp_path / "近景 1.jpg")
     (tmp_path / "近景 1.CR3").touch()
@@ -55,6 +63,7 @@ def test_group_requires_both_similarity_and_time_and_keeps_raw_with_jpeg(tmp_pat
     assert "different.jpg" not in result.output
     manifest = tmp_path / ".picman-stacks.txt"
     assert not manifest.exists()
+    assert not (tmp_path / ".picman-filters").exists()
 
     result = runner.invoke(
         app, ["group", "--source-dir", str(tmp_path), "--seconds", "8", "--yes"]
@@ -64,10 +73,12 @@ def test_group_requires_both_similarity_and_time_and_keeps_raw_with_jpeg(tmp_pat
         "PICMAN_STACKS_V1",
         "%E8%BF%91%E6%99%AF%201.jpg\t%E8%BF%91%E6%99%AF%201.CR3\tnear2.jpg",
     ]
+    assert not (tmp_path / ".picman-filters").exists()
 
 
-def test_select_caches_one_capture_result_for_both_raw_and_jpeg_assets(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("method", ["sharpness", "local"])
+def test_select_replaces_unversioned_scores_and_reuses_current_raw_jpeg_scores(
+    tmp_path, monkeypatch, method
 ):
     jpg = tmp_path / "同一张.jpg"
     raw = tmp_path / "同一张.NEF"
@@ -77,26 +88,30 @@ def test_select_caches_one_capture_result_for_both_raw_and_jpeg_assets(
 
     def fake_score(preview, method, config):
         calls.append(method)
-        return 77.5
+        return 77.5 if len(calls) > 1 else 99.9
 
     monkeypatch.setattr("picman.select_photos.score_photo", fake_score)
     command = [
-        "select",
         "--source-dir",
         str(tmp_path),
         "--method",
-        "sharpness",
+        method,
         "--yes",
     ]
-    runner = CliRunner()
+    result = _invoke_internal_select(command)
+    assert result.exit_code == 0, result.output
+    cache = tmp_path / ".picman-filters" / f"{method}.json"
+    document = json.loads(cache.read_text(encoding="utf-8"))
+    for record in document["photos"].values():
+        del record["result"]["scoring_revision"]
+    cache.write_text(json.dumps(document), encoding="utf-8")
+
     for _ in range(2):
-        result = runner.invoke(app, command)
+        result = _invoke_internal_select(command)
         assert result.exit_code == 0, result.output
 
-    document = json.loads(
-        (tmp_path / ".picman-filters" / "sharpness.json").read_text(encoding="utf-8")
-    )
-    assert calls == ["sharpness"]
+    document = json.loads(cache.read_text(encoding="utf-8"))
+    assert calls == [method, method]
     assert document["photos"]["同一张.jpg"]["status"] == "complete"
     assert document["photos"]["同一张.NEF"]["status"] == "complete"
     assert document["photos"]["同一张.jpg"]["result"]["score"] == 77.5
@@ -111,7 +126,7 @@ def test_missing_llm_config_creates_template(tmp_path, monkeypatch):
     config = tmp_path / "appdata" / "config.toml"
     monkeypatch.setattr(llm_config, "config_path", lambda: config)
     result = CliRunner().invoke(
-        app, ["select", str(tmp_path), "--method", "llm", "--dry-run"]
+        app, ["group", str(tmp_path), "--select", "--method", "llm", "--dry-run"]
     )
     assert result.exit_code == 1
     assert str(config) in result.output
@@ -148,22 +163,19 @@ def test_llm_sends_resized_image_to_configured_chat_endpoint(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("command", ["group", "select"])
-def test_photo_commands_confirm_resolved_current_directory(
-    tmp_path, monkeypatch, command
-):
+def test_group_confirms_resolved_current_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _write_jpeg(tmp_path / "first.jpg")
     _write_jpeg(tmp_path / "second.jpg", 1)
     runner = CliRunner()
-    declined = runner.invoke(app, [command], input="n\n")
+    declined = runner.invoke(app, ["group"], input="n\n")
     assert declined.exit_code == 0
     assert f"Source: {tmp_path}" in declined.output
     assert "Process?" in declined.output and "Abort" in declined.output
     assert "PICMAN_STACKS_V1" not in declined.output
     assert not (tmp_path / ".picman-stacks.txt").exists()
 
-    preview = runner.invoke(app, [command, "--debug"])
+    preview = runner.invoke(app, ["group", "--debug"])
     assert preview.exit_code == 0, preview.output
     assert "Process?" not in preview.output
     assert not (tmp_path / ".picman-stacks.txt").exists()
@@ -279,6 +291,68 @@ def test_group_select_scores_only_stack_members_with_sharpness_by_default(
     assert result.exit_code == 0, result.output
     assert methods == ["sharpness", "sharpness"]
     assert "outside.jpg" not in result.output
+    assert not (tmp_path / ".picman-filters").exists()
+
+
+@pytest.mark.skipif(
+    not shutil.which("exiftool"), reason="ExifTool is required to verify applied labels"
+)
+def test_group_select_saves_new_filter_and_writes_labels_to_winning_pair(
+    tmp_path, monkeypatch
+):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = cls(2026, 12, 2, 3, 4, 5, tzinfo=timezone.utc)
+            return value.astimezone(tz)
+
+    winner = tmp_path / "first.jpg"
+    raw = tmp_path / "first.NEF"
+    loser = tmp_path / "second.jpg"
+    _write_jpeg(winner)
+    raw.write_bytes(b"test raw")
+    _write_jpeg(loser, 1)
+    _write_jpeg(tmp_path / "outside.jpg", 60)
+    scores = iter((80.0, 40.0, 90.0, 50.0))
+    monkeypatch.setattr("picman.group_photos.datetime", FixedDateTime)
+    monkeypatch.setattr(
+        "picman.select_photos.score_photo", lambda *_args: next(scores)
+    )
+
+    command = ["group", str(tmp_path), "--select", "--yes"]
+    runner = CliRunner()
+    result = runner.invoke(app, command)
+    assert result.exit_code == 0, result.output
+    cache = tmp_path / ".picman-filters"
+    first = cache / "group-sharpness-20261202-030405.json"
+    original = first.read_bytes()
+    result = runner.invoke(app, command)
+    assert result.exit_code == 0, result.output
+    second = first.with_stem(first.stem + "-2")
+    assert first.read_bytes() == original
+    assert read_filter(second)["photos"]["first.jpg"]["result"]["score"] == 90.0
+
+    document = read_filter(first)
+    rows = document["photos"]
+    assert set(rows) == {"first.jpg", "first.NEF", "second.jpg"}
+    assert rows["first.jpg"]["result"] == rows["first.NEF"]["result"] == {
+        "stack": 1,
+        "score": 80.0,
+        "rank": 1,
+        "select": True,
+        "suggested_label": "Select",
+    }
+    assert rows["second.jpg"]["result"] == {
+        "stack": 1, "score": 40.0, "rank": 2, "select": False
+    }
+    assert raw.read_bytes() == b"test raw"
+    labels = run_exiftool(
+        ["-j", "-XMP-xmp:Label"], [winner, raw.with_suffix(".xmp"), loser]
+    )
+    assert labels.returncode == 0, labels.stderr
+    assert [row.get("Label") for row in json.loads(labels.stdout)] == [
+        "Select", "Select", None,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -327,16 +401,14 @@ def test_select_applies_each_stack_policy_to_subdirectories(
         "PICMAN_STACKS_V1\ngroup1.jpg\tgroup2.jpg\n"
     )
 
-    runner = CliRunner()
     command = [
-        "select",
         str(tmp_path),
         "--recursive",
         "--debug",
         "--top-percent",
         "100",
     ]
-    result = runner.invoke(app, [*command, *policy])
+    result = _invoke_internal_select([*command, *policy])
     assert result.exit_code == 0, result.output
     shown = {
         line.split()[1].removesuffix(",").replace("\\", "/")
@@ -346,15 +418,82 @@ def test_select_applies_each_stack_policy_to_subdirectories(
     assert shown == expected
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
-def test_bridge_startup_script_has_valid_javascript_syntax(tmp_path):
-    source = Path(__file__).parents[1] / "src" / "picman" / "picman_bridge.jsx"
+def test_bridge_startup_script_exports_ascii_and_targets_bridge(tmp_path):
+    exported = tmp_path / "PicMan.jsx"
+    result = CliRunner().invoke(app, ["group", "--bridge-script", str(exported)])
+    assert result.exit_code == 0, result.output
+    target, _, javascript = exported.read_bytes().decode("ascii").partition("\n")
+    assert target.rstrip("\r") == "#target bridge"
+    assert javascript
+
+    if shutil.which("node") is None:
+        return
     script = tmp_path / "picman_bridge.js"
-    shutil.copyfile(source, script)
+    script.write_text(javascript, encoding="ascii")
     result = subprocess.run(
         ["node", "--check", str(script)], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_bridge_resolves_absolute_legacy_paths_and_relative_v1_keys(tmp_path):
+    exported = tmp_path / "PicMan.jsx"
+    result = CliRunner().invoke(app, ["group", "--bridge-script", str(exported)])
+    assert result.exit_code == 0, result.output
+
+    script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const exported = fs.readFileSync(process.argv[1], "ascii");
+const paths = [];
+const root = "C:\\Photos";
+let data;
+let applyFilter;
+
+function File(path) {
+    paths.push(path);
+    this.exists = false;
+}
+File.openDialog = () => ({
+    open: () => true, read: () => JSON.stringify(data), close() {},
+});
+function Folder() {
+    this.exists = true;
+    this.fsName = root;
+}
+
+vm.runInNewContext(exported.slice(exported.indexOf("\n") + 1), {
+    app: {document: {presentationPath: root, visibleThumbnails: [], stacks: []}},
+    MenuElement: {create(type, title, location, id) {
+        return {set onSelect(handler) {
+            if (id === "picmanApplyFilter") applyFilter = handler;
+        }};
+    }},
+    File, Folder, alert() {}, prompt: () => "label",
+    JSON: undefined,
+});
+
+const absolute = ["E:\\First.jpg", "E:/Second.jpg", "\\\\server\\share\\Third.jpg", "/Fourth.jpg"];
+data = {schema: "picman.filter/v1", results: [...absolute, "nested/Fifth.jpg"].map(path => ({path}))};
+applyFilter();
+assert.deepEqual(paths, [...absolute, root + "/nested/Fifth.jpg"]);
+
+paths.length = 0;
+data = {schema: "picman.filter/v1", photos: {
+    "nested/valid.jpg": {status: "complete", result: {path: "ignored.jpg"}},
+    "E:/outside.jpg": {status: "complete", result: {}},
+    "nested\\invalid.jpg": {status: "complete", result: {}},
+    "../other.jpg": {status: "complete", result: {}},
+}};
+applyFilter();
+assert.deepEqual(paths, [root + "/nested/valid.jpg"]);
+"""
+    check = subprocess.run(
+        ["node", "-e", script, str(exported)], capture_output=True, text=True, check=False
+    )
+    assert check.returncode == 0, check.stderr
 
 
 def test_sharpness_score_is_discriminating_and_penalizes_blur():
@@ -373,3 +512,5 @@ def test_sharpness_score_is_discriminating_and_penalizes_blur():
 
     assert 20 < sharp_score < 95
     assert blurred_score < sharp_score
+    assert score_photo(sharp, "local") == pytest.approx(86.44, abs=0.1)
+    assert score_photo(blurred, "local") == pytest.approx(67.41, abs=0.1)

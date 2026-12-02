@@ -2,10 +2,11 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from importlib.resources import files
+from itertools import count
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from PIL import Image
 import typer
@@ -18,6 +19,7 @@ from .cli_paths import (
     confirm_paths,
     resolve_source,
 )
+from .filter_data import filter_document, filter_paths, update_records, write_filter
 from .photos import Photo, PreviewError, discover_photos, load_preview
 from .select_photos import label_photos, rank_photos, scoring_config
 from .stack_manifest import MANIFEST_NAME, write_stacks
@@ -128,6 +130,50 @@ def export_bridge_script(path: Path) -> None:
     typer.echo(f"Bridge 脚本位于 {path}，请放入 Bridge 的 Startup Scripts 文件夹。")
 
 
+def _record_stack_scores(
+    source: Path,
+    document: dict[str, Any],
+    stack_number: int,
+    stack: list[Photo],
+    ranked: list[tuple[Photo, float]],
+) -> None:
+    unscored = set(stack)
+    for rank, (photo, score) in enumerate(ranked, 1):
+        unscored.remove(photo)
+        result = {
+            "stack": stack_number,
+            "score": score,
+            "rank": rank,
+            "select": rank == 1,
+        }
+        if rank == 1:
+            result["suggested_label"] = "Select"
+        update_records(source, document, photo.paths, status="complete", result=result)
+    for photo in stack:
+        if photo in unscored:
+            update_records(
+                source,
+                document,
+                photo.paths,
+                status="error",
+                result={"stack": stack_number, "error": "Could not load photo preview."},
+            )
+
+
+def _save_group_filter(source: Path, document: dict[str, Any]) -> None:
+    base = document["filter"]["name"]
+    for attempt in count(1):
+        name = base if attempt == 1 else f"{base}-{attempt}"
+        path, _ = filter_paths(source, name)
+        document["filter"]["name"] = name
+        try:
+            write_filter(path, document, overwrite=False)
+        except FileExistsError:
+            continue
+        typer.echo(f"已写入 filter {path}")
+        return
+
+
 def group_photos(
     source: SourceArgument = None,
     seconds: Annotated[
@@ -137,7 +183,7 @@ def group_photos(
         float, typer.Option(min=0.01, max=1, help="同组照片的最低画面相似度。")
     ] = 0.81,
     select: Annotated[
-        bool, typer.Option(help="只在每个堆栈内评分，选一张代表并标记 Select。")
+        bool, typer.Option(help="在每个堆栈内评分，保存 filter，并标记代表为 Select。")
     ] = False,
     method: Annotated[
         str,
@@ -147,7 +193,8 @@ def group_photos(
         bool, typer.Option(help="扫描子目录，每个目录分别建立堆栈。")
     ] = False,
     dry_run: Annotated[
-        bool, typer.Option("--debug", "--dry-run", help="预览堆栈和代表照片。")
+        bool,
+        typer.Option("--debug", "--dry-run", help="预览堆栈和代表，不写清单、filter 或标签。"),
     ] = False,
     bridge_script: Annotated[
         Path | None,
@@ -173,9 +220,20 @@ def group_photos(
             photo.paths[0].parent: [] for photo in photos
         }
         manifests.setdefault(source_dir, [])
+        document = None
+        if select and not dry_run:
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            document = filter_document(
+                f"group-{method}-{timestamp}",
+                description="Scores and representatives for this PicMan grouping run.",
+                method=method,
+                recursive=recursive,
+            )
         representatives = []
-        for stack in stacks:
+        for stack_number, stack in enumerate(stacks, 1):
             ranked = rank_photos(stack, method, config) if select else []
+            if document is not None:
+                _record_stack_scores(source_dir, document, stack_number, stack, ranked)
             if ranked:
                 best, score = ranked[0]
                 representatives.append(best)
@@ -189,6 +247,8 @@ def group_photos(
                 "  " + ", ".join(str(path.relative_to(source_dir)) for path in members)
             )
         if not dry_run:
+            if document is not None:
+                _save_group_filter(source_dir, document)
             for directory, members in manifests.items():
                 if write_stacks(directory, members):
                     typer.echo(f"已写入 {directory / MANIFEST_NAME}")

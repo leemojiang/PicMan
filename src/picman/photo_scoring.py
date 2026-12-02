@@ -18,6 +18,8 @@ from PIL import Image, ImageFilter, ImageStat
 from .llm_config import LLMConfig, load_llm_config
 
 SCORING_METHODS = ("local", "sharpness", "llm")
+# Persisted local scores need a revision when their numerical scale changes.
+SCORING_REVISIONS = {"local": 1, "sharpness": 2}
 
 
 def _edges(image: Image.Image) -> Image.Image:
@@ -34,13 +36,11 @@ def _gray(preview: Image.Image, size: tuple[int, int] = (256, 256)) -> Image.Ima
     return image.convert("L")
 
 
-def _sharpness(image: Image.Image) -> float:
+def _sharpness(image: Image.Image, *, scale: float) -> float:
     """Map edge-detail variance to a gently saturating 0..100 score."""
     edges = _edges(image)
     variance = ImageStat.Stat(edges).var[0]
-    # Camera previews commonly exceed the old 520 scale, which made almost every
-    # photo score 97-100. Keep ordinary high-detail photos in a useful range.
-    return 100.0 * (1.0 - math.exp(-variance / 5000.0))
+    return 100.0 * (1.0 - math.exp(-variance / scale))
 
 
 def _composition(image: Image.Image) -> float:
@@ -95,7 +95,8 @@ def _tonality(image: Image.Image) -> float:
 
 def _local_score(preview: Image.Image) -> float:
     image = _gray(preview)
-    clarity = _sharpness(image)
+    # The composite score was tuned with the original clarity scale.
+    clarity = _sharpness(image, scale=520.0)
     composition = _composition(image)
     tone = _tonality(image)
     return round(
@@ -213,7 +214,8 @@ def score_photo(
             f"Unknown scoring method {method!r}; choose one of: {', '.join(SCORING_METHODS)}."
         )
     if method == "sharpness":
-        return round(_sharpness(_gray(preview)), 2)
+        # The narrower composite scale saturates on ordinary camera previews.
+        return round(_sharpness(_gray(preview), scale=5000.0), 2)
     if method == "llm":
         return _llm_score(preview, config or load_llm_config())
     return _local_score(preview)

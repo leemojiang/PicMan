@@ -23,7 +23,7 @@ from .filter_data import (
 )
 from .llm_config import LLMConfig
 from .photo_metadata import find_xmp_sidecars, write_select_labels
-from .photo_scoring import SCORING_METHODS, score_photo
+from .photo_scoring import SCORING_METHODS, SCORING_REVISIONS, score_photo
 from .photos import RAW_SUFFIXES, Photo, PreviewError, discover_photos, load_preview
 from .stack_manifest import read_stacks
 from .xmp_metadata import read_xmp_metadata
@@ -115,6 +115,7 @@ def _cached_score(
 ) -> float | None:
     records = document["photos"]
     assert isinstance(records, dict)
+    revision = SCORING_REVISIONS.get(method)
     values = []
     for asset in photo.paths:
         record = records.get(_relative(source, asset))
@@ -122,6 +123,8 @@ def _cached_score(
             return None
         result = record.get("result")
         if not isinstance(result, dict) or result.get("method") != method:
+            return None
+        if revision is not None and result.get("scoring_revision") != revision:
             return None
         score = result.get("score")
         if type(score) not in (int, float):
@@ -143,6 +146,7 @@ def _score_candidates(
     ranked = []
     cached = 0
     failed = 0
+    revision = SCORING_REVISIONS.get(method)
     for photo in tqdm(
         photos, desc="Scoring uncached photos", unit="photo", disable=None
     ):
@@ -167,12 +171,15 @@ def _score_candidates(
             failed += 1
             typer.echo(f"跳过 {photo.paths[0].name}: {exc}", err=True)
             continue
+        result = {"score": score, "method": method}
+        if revision is not None:
+            result["scoring_revision"] = revision
         update_records(
             source,
             document,
             photo.paths,
             status="complete",
-            result={"score": score, "method": method},
+            result=result,
         )
         # Persist after every completed image so an interrupted run is resumable.
         write_filter(filter_file, document)
@@ -295,10 +302,6 @@ def select_photos(
         description = (
             f"PicMan {method} culling scores and suggested Select/Reject labels."
         )
-        prompt = (
-            "Score each photo from 0 (very weak) to 100 (strong) using the configured "
-            f"{method} filter. Higher scores are better. These are suggestions for human review."
-        )
         defaults = {
             "threshold": {
                 "field": "score",
@@ -313,7 +316,6 @@ def select_photos(
             source,
             name,
             description=description,
-            prompt=prompt,
             method=method,
             recursive=recursive,
             apply_defaults=defaults,

@@ -1,11 +1,14 @@
-"""Portable, resumable photo-filter result files and agent handoff prompts."""
+"""Portable, resumable photo-filter result files and authoring metadata."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from errno import ENOSYS, EOPNOTSUPP, EPERM
+from pathlib import Path
+from shutil import copyfileobj
 from tempfile import NamedTemporaryFile
 from typing import Any, Iterable
 
@@ -31,12 +34,22 @@ def _validate_name(name: str) -> str:
 
 
 def filter_paths(source: Path, name: str) -> tuple[Path, Path]:
-    """Return the JSON result path and the agent prompt path for one filter."""
+    """Return the JSON path and the legacy prompt path for one filter.
+
+    The second path is kept for callers that still inspect filters created by
+    older PicMan versions. New filters never create or require that sidecar.
+    """
     name = _validate_name(name)
     directory = source.resolve() / FILTER_DIR
     if directory.is_symlink():
         raise ValueError(f"Refusing to use a symlinked filter directory: {directory}")
     return directory / f"{name}.json", directory / f"{name}.prompt.md"
+
+
+def _is_relative_photo_key(key: str) -> bool:
+    return not re.search(r"^[A-Za-z]:|[\\\x00-\x1f\x7f]", key) and all(
+        part not in {"", ".", ".."} for part in key.split("/")
+    )
 
 
 def _relative_key(source: Path, asset: Path) -> str:
@@ -45,7 +58,7 @@ def _relative_key(source: Path, asset: Path) -> str:
     except ValueError:
         raise ValueError(f"{asset} is outside the filter directory {source}.") from None
     key = relative.as_posix()
-    if not key or key == "." or ".." in PurePosixPath(key).parts:
+    if not _is_relative_photo_key(key):
         raise ValueError(f"Invalid photo path for a filter: {asset}")
     return key
 
@@ -62,44 +75,31 @@ def _photo_records(source: Path, *, recursive: bool) -> dict[str, dict[str, Any]
     return dict(sorted(records.items(), key=lambda item: item[0].casefold()))
 
 
-def _prompt_text(
+def filter_document(
     name: str,
-    description: str,
-    prompt: str,
-    result_file: Path,
-    prompt_file: Path,
-) -> str:
-    task = (
-        prompt.strip()
-        or description.strip()
-        or "(Describe the selection or tagging task here.)"
-    )
-    return f"""# PicMan photo filter: {name}
-
-{task}
-
-## Files
-
-- Results: `{result_file.name}`
-- This brief: `{prompt_file.name}`
-- Photo keys are paths relative to the folder containing `{FILTER_DIR}`, using `/` separators.
-
-## Processing contract
-
-1. Read the JSON result file and process records whose `status` is `pending` or `error`.
-2. Do not add, rename, or remove photo keys. Treat `schema`, `filter`, and existing completed results as user data.
-3. For each processed photo, keep `status` as `complete` and write a JSON object to `result`.
-4. On failure, use `status: "error"` and put a short `error` string in `result`.
-5. Leave unprocessed photos as `pending` or `error`. The file can be resumed at any time.
-6. Write the JSON atomically after each photo or small batch. Keep UTF-8 JSON valid at every save.
-
-The `result` object is intentionally open-ended. Use only the fields needed by the task. Common conventions are
-`score` (0-100), `label`/`suggested_label` (for example `Select` or `Reject`), `tags` (a string array), and
-`comment` (a short explanation). The field names can be changed as long as the task brief and later application
-settings agree.
-
-Do not edit the images, XMP metadata, or Bridge state unless the user explicitly asks for that separate action.
-"""
+    *,
+    description: str = "",
+    prompt: str = "",
+    method: str | None = None,
+    recursive: bool = False,
+    apply_defaults: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build filter metadata and an empty map of asset records."""
+    now = _timestamp()
+    return {
+        "schema": FILTER_SCHEMA,
+        "filter": {
+            "name": _validate_name(name),
+            "description": description.strip(),
+            "prompt": prompt.strip(),
+            "method": (method or "custom").strip() or "custom",
+            "recursive": recursive,
+            "created_at": now,
+            "updated_at": now,
+            "apply_defaults": apply_defaults or {},
+        },
+        "photos": {},
+    }
 
 
 def new_filter(
@@ -112,35 +112,22 @@ def new_filter(
     recursive: bool = False,
     apply_defaults: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Create a resumable per-evidence JSON filter and a companion prompt."""
+    """Create a resumable per-asset JSON filter."""
     source = source.resolve()
-    name = _validate_name(name)
-    result_file, prompt_file = filter_paths(source, name)
-    if result_file.exists() or prompt_file.exists():
-        raise FileExistsError(result_file if result_file.exists() else prompt_file)
+    result_file, _legacy_prompt_file = filter_paths(source, name)
+    if result_file.exists():
+        raise FileExistsError(result_file)
 
-    now = _timestamp()
-    document: dict[str, Any] = {
-        "schema": FILTER_SCHEMA,
-        "filter": {
-            "name": name,
-            "description": description.strip(),
-            "prompt": prompt.strip(),
-            "method": (method or "custom").strip() or "custom",
-            "recursive": recursive,
-            "created_at": now,
-            "updated_at": now,
-            "apply_defaults": apply_defaults or {},
-        },
-        "photos": _photo_records(source, recursive=recursive),
-    }
-    write_filter(result_file, document, overwrite=False)
-    prompt_file.parent.mkdir(parents=True, exist_ok=True)
-    prompt_file.write_text(
-        _prompt_text(name, description, prompt, result_file, prompt_file),
-        encoding="utf-8",
-        newline="\n",
+    document = filter_document(
+        name,
+        description=description,
+        prompt=prompt,
+        method=method,
+        recursive=recursive,
+        apply_defaults=apply_defaults,
     )
+    document["photos"] = _photo_records(source, recursive=recursive)
+    write_filter(result_file, document, overwrite=False)
     return document
 
 
@@ -157,7 +144,7 @@ def ensure_filter(
     """Open an existing filter or create it, adding newly discovered photos as pending."""
     source = source.resolve()
     name = _validate_name(name)
-    result_file, prompt_file = filter_paths(source, name)
+    result_file, _legacy_prompt_file = filter_paths(source, name)
     if not result_file.exists():
         return new_filter(
             source,
@@ -197,12 +184,6 @@ def ensure_filter(
         metadata["apply_defaults"] = apply_defaults
     metadata["updated_at"] = _timestamp()
     write_filter(result_file, document)
-    if not prompt_file.exists():
-        prompt_file.write_text(
-            _prompt_text(name, description, prompt, result_file, prompt_file),
-            encoding="utf-8",
-            newline="\n",
-        )
     return document
 
 
@@ -221,14 +202,7 @@ def read_filter(path: Path) -> dict[str, Any]:
     if not isinstance(metadata.get("name"), str) or not metadata["name"].strip():
         raise ValueError(f"Filter {path} has no valid filter.name.")
     for relative, record in photos.items():
-        normalized = relative.replace("\\", "/") if isinstance(relative, str) else ""
-        if (
-            not isinstance(relative, str)
-            or not relative
-            or relative != normalized
-            or normalized.startswith("/")
-            or any(part in {"", ".", ".."} for part in normalized.split("/"))
-        ):
+        if not _is_relative_photo_key(relative):
             raise ValueError(f"Invalid photo key in {path}: {relative!r}")
         if not isinstance(record, dict):
             raise ValueError(f"Invalid photo record in {path}: {relative!r}")
@@ -255,9 +229,25 @@ def write_filter(
             json.dump(document, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.write("\n")
             stream.flush()
-        if not overwrite and path.exists():
-            raise FileExistsError(path)
-        temporary.replace(path)
+        if overwrite:
+            temporary.replace(path)
+        elif os.name == "nt":
+            temporary.rename(path)
+        else:
+            try:
+                path.hardlink_to(temporary)
+            except OSError as exc:
+                if exc.errno not in {ENOSYS, EOPNOTSUPP, EPERM}:
+                    raise
+                # Filesystems such as exFAT may not support hard links.
+                with temporary.open("rb") as source:
+                    target = path.open("xb")
+                    try:
+                        with target:
+                            copyfileobj(source, target)
+                    except OSError:
+                        path.unlink(missing_ok=True)
+                        raise
     finally:
         if temporary:
             temporary.unlink(missing_ok=True)

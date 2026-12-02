@@ -1,0 +1,39 @@
+{
+  "schema": "picman.filter/v1",
+  "filter": {
+    "name": "task-20261202-120000",
+    "description": "Review strong landscape photographs.",
+    "prompt": "Evaluate each photo for a clear subject, intentional composition, and usable tonal range. Write a 0-100 score, an explicit suggested_label of Select or Reject, useful keyword tags, and a short comment explaining the decision.",
+    "method": "agent",
+    "recursive": false,
+    "created_at": "2026-12-02T12:00:00+00:00",
+    "updated_at": "2026-12-02T12:05:00+00:00",
+    "apply_defaults": {
+      "threshold": {
+        "value": 60,
+        "selected_label": "Select",
+        "unselected_label": "Reject"
+      }
+    }
+  },
+  "photos": {
+    "IMG_1001.JPG": {
+      "status": "complete",
+      "result": {
+        "score": 92,
+        "suggested_label": "Select",
+        "tags": [
+          "landscape",
+          "sunrise"
+        ],
+        "comment": "Clear subject, balanced foreground, and controlled highlights."
+      },
+      "updated_at": "2026-12-02T12:05:00+00:00"
+    },
+    "IMG_1002.JPG": {
+      "status": "pending",
+      "result": {},
+      "updated_at": null
+    }
+  }
+}

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 from PIL import Image
 from typer.testing import CliRunner
 
+from picman.filter_commands import filter_app
 from picman.main import app
 from picman.filter_data import (
     FILTER_SCHEMA,
@@ -17,6 +19,24 @@ from picman.filter_data import (
     update_photo_result,
     write_filter,
 )
+
+
+AGENT_FILTER_NAME = "task-20261202-120000"
+
+
+NONCANONICAL_PHOTO_KEYS = [
+    "../outside.jpg",
+    "/etc/passwd",
+    "a\\b.jpg",
+    "a//b.jpg",
+    "a/",
+    "./a.jpg",
+    "a/./b.jpg",
+    "a/../b.jpg",
+    "C:/photos/image.jpg",
+    "C:photos/image.jpg",
+    "a\nb.jpg",
+]
 
 
 def _photo(path: Path) -> None:
@@ -54,7 +74,10 @@ def test_new_filter_has_flexible_per_image_pending_records(tmp_path):
     )
     result_path, prompt_path = filter_paths(tmp_path, "landscape")
     assert read_filter(result_path) == document
-    assert "intentionally open-ended" in prompt_path.read_text(encoding="utf-8")
+    assert not prompt_path.exists()
+    assert json.loads(result_path.read_text(encoding="utf-8"))["filter"]["prompt"] == (
+        "Mark landscape scenes and explain why."
+    )
     with pytest.raises(FileExistsError):
         new_filter(tmp_path, "landscape")
 
@@ -86,9 +109,10 @@ def test_ensure_filter_adds_new_paths_and_preserves_completed_results(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "bad_path", ["../outside.jpg", "/etc/passwd", "a\\b.jpg", "a//b.jpg", "./a.jpg"]
+    "bad_path",
+    NONCANONICAL_PHOTO_KEYS,
 )
-def test_read_filter_rejects_paths_outside_normalized_source(tmp_path, bad_path):
+def test_read_filter_rejects_noncanonical_photo_keys(tmp_path, bad_path):
     document = {
         "schema": FILTER_SCHEMA,
         "filter": {"name": "safe"},
@@ -192,35 +216,82 @@ def test_update_requires_an_existing_photo_record(tmp_path):
         update_photo_result(document, "missing.jpg", status="complete", result={})
 
 
-def test_filter_cli_creates_lists_and_inspects_agent_work(tmp_path):
+def test_filter_cli_lists_and_inspects_agent_work_without_creation(tmp_path):
     _photo(tmp_path / "first.jpg")
-    runner = CliRunner()
-    created = runner.invoke(
-        app,
-        [
-            "filter",
-            "init",
-            "--name",
-            "portraits",
-            "--source-dir",
-            str(tmp_path),
-            "--description",
-            "Find portraits",
-            "--prompt",
-            "Mark clear portraits and add keywords.",
-        ],
+    document = new_filter(
+        tmp_path,
+        AGENT_FILTER_NAME,
+        description="Find portraits",
+        prompt="Mark clear portraits and add keywords.",
+        method="agent",
     )
-    assert created.exit_code == 0, created.output
-    result_path, prompt_path = filter_paths(tmp_path, "portraits")
-    assert result_path.exists() and prompt_path.exists()
+    result_path, prompt_path = filter_paths(tmp_path, AGENT_FILTER_NAME)
+    assert result_path.exists()
+    assert not prompt_path.exists()
+    assert read_filter(result_path) == document
 
+    runner = CliRunner()
     listed = runner.invoke(app, ["filter", "list", "--source-dir", str(tmp_path)])
     assert listed.exit_code == 0, listed.output
-    assert "portraits: 1 files" in listed.output
+    assert f"{AGENT_FILTER_NAME}: 1 files" in listed.output
 
     status = runner.invoke(
         app,
-        ["filter", "status", "--name", "portraits", "--source-dir", str(tmp_path)],
+        [
+            "filter",
+            "status",
+            "--name",
+            AGENT_FILTER_NAME,
+            "--source-dir",
+            str(tmp_path),
+        ],
     )
     assert status.exit_code == 0, status.output
     assert "pending: 1" in status.output
+    assert "Instructions: filter.prompt in the JSON file" in status.output
+
+
+def test_cli_hides_standalone_selection_and_filter_creation():
+    assert "select" not in {command.name for command in app.registered_commands}
+    assert "init" not in {command.name for command in filter_app.registered_commands}
+
+    runner = CliRunner()
+    select_help = runner.invoke(app, ["select", "--help"])
+    assert select_help.exit_code == 2
+    assert "No such command 'select'" in select_help.output
+
+    filter_init = runner.invoke(
+        app,
+        ["filter", "init", "--name", "landscapes"],
+    )
+    assert filter_init.exit_code == 2
+    assert "No such command 'init'" in filter_init.output
+
+
+def test_repository_schema_and_template_match_filter_contract():
+    root = Path(__file__).resolve().parents[1]
+    schema_path = root / "skills/picman-filter/references/picman-filter-v1.schema.json"
+    template_path = root / "skills/picman-filter/assets/picman-filter-v1.json"
+
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    template = read_filter(template_path)
+
+    assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert schema["properties"]["schema"]["const"] == FILTER_SCHEMA
+    assert set(schema["required"]) <= set(template)
+    assert template["schema"] == FILTER_SCHEMA
+    assert template["filter"]["prompt"]
+    assert re.fullmatch(r"task-\d{8}-\d{6}", template["filter"]["name"])
+    assert "tag" not in template["photos"]["IMG_1001.JPG"]["result"]
+    assert template["photos"]["IMG_1001.JPG"]["result"]["suggested_label"] == "Select"
+
+
+@pytest.mark.parametrize("bad_path", NONCANONICAL_PHOTO_KEYS)
+def test_repository_schema_rejects_noncanonical_photo_keys(bad_path):
+    root = Path(__file__).resolve().parents[1]
+    schema_path = root / "skills/picman-filter/references/picman-filter-v1.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+
+    pattern = schema["properties"]["photos"]["propertyNames"]["pattern"]
+    assert re.search(pattern, bad_path) is None
+    assert re.search(pattern, "photos/day-1/IMG_1001.JPG") is not None
