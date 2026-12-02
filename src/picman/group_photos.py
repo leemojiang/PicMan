@@ -57,7 +57,7 @@ def similarity(left: Fingerprint, right: Fingerprint) -> float:
 def group_similar(
     photos: list[Photo], window: timedelta, threshold: float
 ) -> list[list[Photo]]:
-    """Build same-folder stacks whose dated captures all satisfy both limits."""
+    """Stack at least two distinct captures that meet both limits."""
     by_directory: dict[Path, list[Photo]] = defaultdict(list)
     for photo in photos:
         by_directory[photo.paths[0].parent].append(photo)
@@ -81,16 +81,12 @@ def group_similar(
                 index + 1 < len(dated) and dated[index + 1][0] - captured <= window
             )
             if not has_neighbor:
-                if len(photo.paths) > 1:
-                    stacks.append([photo])
                 continue
             try:
                 with load_preview(photo) as preview:
                     visual = fingerprint(preview)
             except PreviewError as exc:
                 typer.echo(f"跳过相似度比较 {exc}", err=True)
-                if len(photo.paths) > 1:
-                    stacks.append([photo])
                 continue
 
             while (
@@ -106,16 +102,7 @@ def group_similar(
             else:
                 groups.append(([photo], [visual], captured))
 
-        stacks.extend(
-            members
-            for members, _, _ in groups
-            if sum(len(photo.paths) for photo in members) > 1
-        )
-        stacks.extend(
-            [photo]
-            for photo in captures
-            if photo.captured_at is None and len(photo.paths) > 1
-        )
+        stacks.extend(members for members, _, _ in groups if len(members) > 1)
     return stacks
 
 

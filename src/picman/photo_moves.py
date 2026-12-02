@@ -7,7 +7,7 @@ from pathlib import Path
 from tqdm import tqdm
 from typer import echo
 
-from .photos import IMAGE_SUFFIXES
+from .photos import IMAGE_SUFFIXES, JPEG_SUFFIXES, RAW_SUFFIXES
 from .stack_manifest import MANIFEST_NAME, read_stacks, write_stacks
 
 
@@ -55,6 +55,16 @@ def _plan_moves(units: list[tuple[list[Path], Path]]) -> dict[Path, Path]:
     return moves
 
 
+def _is_single_raw_capture(members: list[Path]) -> bool:
+    stem = members[0].stem.casefold()
+    suffixes = {member.suffix.lower() for member in members}
+    return (
+        bool(suffixes & RAW_SUFFIXES)
+        and suffixes <= RAW_SUFFIXES | JPEG_SUFFIXES
+        and all(member.stem.casefold() == stem for member in members)
+    )
+
+
 def _redistribute_stacks(
     original: dict[Path, list[tuple[Path, ...]]], moves: dict[Path, Path]
 ) -> dict[Path, list[tuple[Path, ...]]]:
@@ -70,7 +80,7 @@ def _redistribute_stacks(
                 destination = moves.get(member, member)
                 partitions[destination.parent].append(destination)
             for target, members in partitions.items():
-                if len(members) < 2:
+                if len(members) < 2 or _is_single_raw_capture(members):
                     continue
                 # Preserve the top photo when it stays with that subset.
                 if target == directory:

@@ -111,7 +111,7 @@ This command reads ratings and labels from images and sidecars.
 - Captures with the `Select` label stay in the source folder.
 - Remaining unrated captures go to `pending`.
 
-The RAW/JPEG pair and its sidecars follow the same decision. If photos in one stack go to different folders, each folder's manifest retains the members it received when at least two remain together. Open the destination folder in Bridge and import its updated manifest to recreate native stacks after moving files.
+The RAW/JPEG pair and its sidecars follow the same decision. If a stack splits across folders, each destination keeps a stack only when at least two distinct captures remain together. Open the destination folder in Bridge and import its updated manifest to recreate native stacks after moving files.
 
 ### Group Similar Photos in Adobe Bridge
 
@@ -122,7 +122,7 @@ pm group --select --method local --debug
 pm group --source-dir "./photos" --seconds 20 --min-similarity 0.78 --recursive
 ```
 
-PicMan uses EXIF capture time and preview similarity to group nearby photos. Same-folder, same-stem RAW and JPEG files count as one capture and stay together, including when the capture time is missing.
+PicMan uses EXIF capture time and preview similarity to group nearby photos. Each stack requires at least two distinct captures. Same-folder, same-stem RAW and JPEG files count as one capture. When that capture joins a stack, both files are included.
 
 With **`--select`**, PicMan scores the captures in each stack and writes a filter at `.picman-filters/group-<method>-YYYYMMDD-HHMMSS.json` using UTC. If that file already exists, PicMan appends `-2`, `-3`, and so on. It tags the highest-scoring capture in each stack `Select` in XMP and puts it first in the Bridge import plan. The JPEG is the preferred preview for a RAW/JPEG pair, and both assets receive the winner's label. The default scoring method is **`sharpness`**.
 

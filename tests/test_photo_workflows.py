@@ -51,6 +51,7 @@ def test_group_requires_both_similarity_and_time_and_keeps_raw_with_jpeg(tmp_pat
     _write_jpeg(tmp_path / "near2.jpg", 6)
     _write_jpeg(tmp_path / "too-late.jpg", 12)
     _write_jpeg(tmp_path / "different.jpg", 1, different=True)
+    (tmp_path / "different.ORF").touch()
 
     runner = CliRunner()
     result = runner.invoke(
@@ -74,6 +75,18 @@ def test_group_requires_both_similarity_and_time_and_keeps_raw_with_jpeg(tmp_pat
         "%E8%BF%91%E6%99%AF%201.jpg\t%E8%BF%91%E6%99%AF%201.CR3\tnear2.jpg",
     ]
     assert not (tmp_path / ".picman-filters").exists()
+
+
+def test_group_removes_pair_only_stack_from_legacy_manifest(tmp_path):
+    Image.new("RGB", (64, 64)).save(tmp_path / "single.jpg")
+    (tmp_path / "single.ORF").touch()
+    manifest = tmp_path / ".picman-stacks.txt"
+    manifest.write_text("PICMAN_STACKS_V1\nsingle.jpg\tsingle.ORF\n")
+
+    result = CliRunner().invoke(app, ["group", str(tmp_path), "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert manifest.read_text() == "PICMAN_STACKS_V1\n"
 
 
 @pytest.mark.parametrize("method", ["sharpness", "local"])
@@ -244,11 +257,9 @@ def test_rate_keeps_select_pair_and_redistributes_mixed_stack(tmp_path):
     )
     result = CliRunner().invoke(app, ["rate", "--source-dir", str(tmp_path)])
     assert result.exit_code == 0, result.output
+    assert (tmp_path / "picked.jpg").exists()
     assert (tmp_path / "picked.NEF").read_bytes() == b"raw"
-    assert manifest.read_text().splitlines() == [
-        "PICMAN_STACKS_V1",
-        "picked.jpg\tpicked.NEF",
-    ]
+    assert manifest.read_text().splitlines() == ["PICMAN_STACKS_V1"]
     assert (tmp_path / "pending" / ".picman-stacks.txt").read_text().splitlines() == [
         "PICMAN_STACKS_V1",
         "unrated.jpg\tunrated2.jpg",
@@ -280,6 +291,7 @@ def test_group_select_scores_only_stack_members_with_sharpness_by_default(
     _write_jpeg(tmp_path / "first.jpg")
     _write_jpeg(tmp_path / "second.jpg", 1)
     _write_jpeg(tmp_path / "outside.jpg", 60)
+    (tmp_path / "outside.ORF").touch()
     methods = []
 
     def fake_score(preview, method, config):
